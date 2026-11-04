@@ -90,6 +90,113 @@ export function formatWsReceiveMessage({ id, from, name, content, createdAt }) {
 }
 
 /**
+ * Validates that a string is a valid ISO-8601 UTC timestamp ending in Z,
+ * with valid calendar date and time components, supporting 0 to 6 fractional digits.
+ *
+ * @param {string} val
+ * @returns {boolean}
+ */
+export function isValidIsoUtcTimestamp(val) {
+  if (typeof val !== 'string') return false;
+
+  // Strict format check: YYYY-MM-DDTHH:mm:ss[.SSSSSS]Z (1 to 6 fractional digits)
+  const match = val.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,6})?Z$/);
+  if (!match) return false;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+
+  if (year < 1) return false;
+  if (month < 1 || month > 12) return false;
+  if (hour < 0 || hour > 23) return false;
+  if (minute < 0 || minute > 59) return false;
+  if (second < 0 || second > 59) return false;
+
+  // Verify calendar rollover (e.g. Feb 30, non-leap Feb 29)
+  // Date.UTC(year) adds 1900 if 0 <= year <= 99; use setUTCFullYear(year) to handle 0001-0099 accurately.
+  const d = new Date(Date.UTC(2000, month - 1, day, hour, minute, second));
+  d.setUTCFullYear(year);
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day &&
+    d.getUTCHours() === hour &&
+    d.getUTCMinutes() === minute &&
+    d.getUTCSeconds() === second
+  );
+}
+
+/**
+ * Zod schema for ISO-8601 UTC timestamps with calendar accuracy and microsecond support.
+ */
+export const isoUtcTimestampSchema = z
+  .string({ required_error: 'timestamp is required' })
+  .refine(
+    (val) => isValidIsoUtcTimestamp(val),
+    'Must be a valid ISO-8601 UTC timestamp ending in Z with a valid calendar date and time'
+  );
+
+/**
+ * Common envelope schema for Redis Pub/Sub events.
+ */
+export const pubSubEnvelopeSchema = z
+  .object({
+    event: z.string().min(1, 'event cannot be empty'),
+    version: z.literal(1),
+    occurredAt: isoUtcTimestampSchema,
+    payload: z.record(z.unknown()),
+  })
+  .strict();
+
+/**
+ * Schema for the payload of a 'message.created' Redis Pub/Sub event.
+ */
+export const messageCreatedPayloadSchema = z
+  .object({
+    recipientUserId: z.string().uuid('recipientUserId must be a valid UUID'),
+    message: z
+      .object({
+        id: z.string().uuid('id must be a valid UUID'),
+        from: z.string().uuid('from must be a valid UUID'),
+        name: z.string(),
+        content: z.string().min(1),
+        createdAt: isoUtcTimestampSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
+/**
+ * Formats a versioned message.created Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {string} params.recipientUserId - Target recipient user UUID
+ * @param {Object} params.message - Direct message DTO
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubMessageCreated({ recipientUserId, message }) {
+  return JSON.stringify({
+    event: 'message.created',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      recipientUserId,
+      message: {
+        id: message.id,
+        from: message.from,
+        name: message.name,
+        content: message.content,
+        createdAt: message.createdAt,
+      },
+    },
+  });
+}
+
+/**
  * Creates a structured WebSocket protocol error envelope.
  *
  * @param {Object} params

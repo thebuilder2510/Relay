@@ -124,4 +124,6 @@ class ConnectionManager {
   }
 }
 
-export const connectionManager = new ConnectionManager();
+const connectionManager = new ConnectionManager();
+
+export { ConnectionManager, connectionManager };

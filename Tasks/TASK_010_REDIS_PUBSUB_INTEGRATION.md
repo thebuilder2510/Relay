@@ -1,6 +1,6 @@
 # TASK-010: Redis Pub/Sub Integration
 
-**Status:** Not started  
+**Status:** Completed  
 **Task type:** Phase 1 implementation  
 **Learning record:** `docs/learning/TASK_010.md`
 
@@ -67,17 +67,17 @@ The `event` value and `payload` must follow the event-specific contract in `WEBS
 
 ## Acceptance criteria
 
-- [ ] Publisher and subscriber use separate Redis connections.
-- [ ] Each backend instance subscribes to `relay:pubsub:messages` before accepting traffic.
-- [ ] A recipient connected to a different backend instance receives the message notification through Pub/Sub.
-- [ ] Same-instance recipient routing remains functional.
-- [ ] Sender ACK is sent directly by the originating gateway and is not published.
-- [ ] Publish occurs only after the message transaction commits.
-- [ ] Duplicate message retries do not cause duplicate notification publication.
-- [ ] Malformed, unknown, or unsupported Pub/Sub events are safely handled and logged.
-- [ ] Subscriber reconnect restores the subscription without assuming replay of missed messages.
-- [ ] Redis failure follows the approved readiness/WebSocket policy; no false guarantee or local-only fallback is introduced.
-- [ ] Smoke checks verify cross-instance routing where practical.
+- [x] Publisher and subscriber use separate Redis connections.
+- [x] Each backend instance subscribes to `relay:pubsub:messages` before accepting traffic.
+- [x] A recipient connected to a different backend instance receives the message notification through Pub/Sub.
+- [x] Same-instance recipient routing remains functional.
+- [x] Sender ACK is sent directly by the originating gateway and is not published.
+- [x] Publish occurs only after the message transaction commits.
+- [x] Duplicate message retries do not cause duplicate notification publication.
+- [x] Malformed, unknown, or unsupported Pub/Sub events are safely handled and logged.
+- [x] Subscriber reconnect restores the subscription without assuming replay of missed messages.
+- [x] Redis failure follows the approved readiness/WebSocket policy; no false guarantee or local-only fallback is introduced.
+- [x] Smoke checks verify cross-instance routing where practical.
 
 ## Plan-first gate
 

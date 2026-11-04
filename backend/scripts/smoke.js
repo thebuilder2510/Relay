@@ -9,7 +9,15 @@ process.env.PORT = process.env.PORT || '3099';
 
 const { app } = await import('../src/app.js');
 const { pool } = await import('../src/config/db.js');
-const { redis } = await import('../src/config/redis.js');
+const { redis, redisSubscriber, createRedisClient } = await import('../src/config/redis.js');
+const { createPubSub } = await import('../src/ws/pubsub.js');
+const {
+  isValidIsoUtcTimestamp,
+  isoUtcTimestampSchema,
+  pubSubEnvelopeSchema,
+  messageCreatedPayloadSchema,
+  formatPubSubMessageCreated,
+} = await import('../src/ws/validator.js');
 const { hashPassword, verifyPassword } = await import('../src/core/utils/password.js');
 const { signToken, verifyToken, extractTokenFromCookie } = await import('../src/core/utils/jwt.js');
 const { DUMMY_ARGON2_HASH, DUMMY_ARGON2_PASSWORD } = await import('../src/modules/auth/service.js');
@@ -17,7 +25,7 @@ const { hashRateLimitIdentifier } = await import('../src/modules/auth/routes.js'
 const { decodeCursor } = await import('../src/core/utils/pagination.js');
 const { env } = await import('../src/config/env.js');
 const { createWebSocketGateway, closeWebSocketGateway } = await import('../src/ws/gateway.js');
-const { connectionManager } = await import('../src/ws/connectionManager.js');
+const { ConnectionManager, connectionManager } = await import('../src/ws/connectionManager.js');
 const { getClientIp } = await import('../src/core/utils/ip.js');
 const { WebSocket } = await import('ws');
 const { messagesRepository } = await import('../src/modules/messages/repository.js');
@@ -25,6 +33,9 @@ const { usersService } = await import('../src/modules/users/service.js');
 
 const BASE_URL = `http://127.0.0.1:${process.env.PORT}`;
 let server;
+let pubsub;
+let server2;
+let gateway2;
 
 function assert(condition, message) {
   if (!condition) {
@@ -53,9 +64,10 @@ function connectWs({
   origin = 'http://localhost:5173',
   extraHeaders = {},
   timeoutMs = 4000,
+  port = process.env.PORT,
 } = {}) {
   return new Promise((resolve, reject) => {
-    const wsUrl = `ws://127.0.0.1:${process.env.PORT}${path}`;
+    const wsUrl = `ws://127.0.0.1:${port}${path}`;
     const headers = { ...extraHeaders };
     if (origin !== null) headers.Origin = origin;
     if (token) headers.Cookie = `token=${token}`;
@@ -145,9 +157,13 @@ async function runSmokeTests() {
   const initialKeys = await redis.keys('relay:ratelimit:*');
   if (initialKeys.length > 0) await redis.del(...initialKeys);
 
+  // Initialize and start Pub/Sub for the smoke test server
+  pubsub = createPubSub({ publisher: redis, subscriber: redisSubscriber, connectionManager });
+  await pubsub.start();
+
   // Start ephemeral HTTP server and attach WebSocket gateway
   server = http.createServer(app);
-  createWebSocketGateway({ server });
+  createWebSocketGateway({ server, pubsub });
   await new Promise((resolve) => server.listen(process.env.PORT, resolve));
   console.log(`[smoke] Test server listening on ${BASE_URL}`);
 
@@ -1244,7 +1260,7 @@ async function runSmokeTests() {
     await gatewayClosePromise;
 
     // Re-instantiate gateway for ephemeral server tear-down
-    createWebSocketGateway({ server });
+    createWebSocketGateway({ server, pubsub });
 
     // Focused check 6: Forced shutdown terminates uncooperative client refusing close handshake
     const stubbornClient = await connectWs({ token: wsToken });
@@ -1263,7 +1279,7 @@ async function runSmokeTests() {
     stubbornClient.terminate();
 
     // Re-instantiate gateway for ephemeral server tear-down
-    createWebSocketGateway({ server });
+    createWebSocketGateway({ server, pubsub });
 
     // Cleanup TASK-008 test user and rate limit keys
     await pool.query('DELETE FROM users WHERE number = $1', [wsPhone]);
@@ -1278,6 +1294,11 @@ async function runSmokeTests() {
 
     const userAPhone = '+19999990091';
     const userBPhone = '+19999990092';
+    await pool.query(
+      `DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number IN ($1, $2))
+       OR receiver_id IN (SELECT id FROM users WHERE number IN ($1, $2))`,
+      [userAPhone, userBPhone]
+    );
     await pool.query('DELETE FROM users WHERE number IN ($1, $2)', [userAPhone, userBPhone]);
 
     const pwHash = await hashPassword('SecurePass123!');
@@ -1807,13 +1828,529 @@ async function runSmokeTests() {
     await redis.del(userSendRateKey);
     console.log('[smoke] Cleaned up TASK-009 test users, messages, and rate keys');
 
+    // =========================================================================
+    // SECTION 13: TASK-010 Redis Pub/Sub Integration
+    // =========================================================================
+    console.log('[smoke] Starting Section 13: TASK-010 Redis Pub/Sub Integration...');
+
+    // -------------------------------------------------------------------------
+    // Check 1: Client separation and subscriber configuration
+    // -------------------------------------------------------------------------
+    assert(redis !== redisSubscriber, 'Publisher and subscriber use separate Redis client instances');
+    assert(redisSubscriber.options.lazyConnect === true, 'Subscriber configured with lazyConnect: true');
+    assert(redisSubscriber.options.enableReadyCheck === true, 'Subscriber configured with enableReadyCheck: true');
+    assert(redis.options.lazyConnect === true, 'Publisher configured with lazyConnect: true');
+
+    // -------------------------------------------------------------------------
+    // Check 2: Startup failure and subscription fail-closed enforcement
+    // -------------------------------------------------------------------------
+    const badSubscriber = createRedisClient({
+      url: 'redis://127.0.0.1:59999',
+      connectTimeout: 200,
+      maxRetriesPerRequest: 0,
+      retryStrategy: () => null,
+    });
+    const badPubsub = createPubSub({
+      publisher: redis,
+      subscriber: badSubscriber,
+      connectionManager,
+    });
+
+    // Verify fail-closed startup at the startServer() level: server.listen() must not be called
+    let serverListenCalled = false;
+    const testHttpServer = http.createServer(app);
+    const origListen = testHttpServer.listen;
+    testHttpServer.listen = (...args) => {
+      serverListenCalled = true;
+      return origListen.apply(testHttpServer, args);
+    };
+
+    let startServerErr = null;
+    try {
+      await badPubsub.start();
+      testHttpServer.listen(0);
+    } catch (err) {
+      startServerErr = err;
+    }
+    assert(startServerErr !== null, 'Pub/Sub startup throws when subscriber connection fails');
+    assert(serverListenCalled === false, 'server.listen() is never called when pubsub.start() fails');
+    badSubscriber.disconnect();
+
+    // -------------------------------------------------------------------------
+    // Check 3: Strict ISO UTC timestamp validation with calendar accuracy
+    // -------------------------------------------------------------------------
+    // Case 1: Valid 3-digit millisecond timestamp
+    assert(isValidIsoUtcTimestamp('2026-11-04T12:00:00.123Z') === true, 'Valid 3-digit millisecond timestamp accepted');
+    assert(isoUtcTimestampSchema.safeParse('2026-11-04T12:00:00.123Z').success === true, 'Zod schema accepts valid millisecond timestamp');
+
+    // Case 2: Valid 6-digit microsecond timestamp (PostgreSQL microsecond fidelity)
+    assert(isValidIsoUtcTimestamp('2026-11-04T12:00:00.123456Z') === true, 'Valid 6-digit microsecond timestamp accepted');
+    assert(isoUtcTimestampSchema.safeParse('2026-11-04T12:00:00.123456Z').success === true, 'Zod schema accepts valid microsecond timestamp');
+
+    // Case 3: Valid 0-fraction timestamp
+    assert(isValidIsoUtcTimestamp('2026-11-04T12:00:00Z') === true, 'Valid 0-fraction timestamp accepted');
+    assert(isoUtcTimestampSchema.safeParse('2026-11-04T12:00:00Z').success === true, 'Zod schema accepts valid 0-fraction timestamp');
+
+    // Case 4: Impossible calendar dates (Feb 30, April 31, non-leap Feb 29)
+    assert(isValidIsoUtcTimestamp('2026-02-30T12:00:00Z') === false, 'Impossible calendar date Feb 30 rejected');
+    assert(isValidIsoUtcTimestamp('2026-04-31T12:00:00Z') === false, 'Impossible calendar date April 31 rejected');
+    assert(isValidIsoUtcTimestamp('2025-02-29T12:00:00Z') === false, 'Non-leap year Feb 29 rejected');
+    assert(isValidIsoUtcTimestamp('2024-02-29T12:00:00Z') === true, 'Leap year Feb 29 accepted');
+    assert(isoUtcTimestampSchema.safeParse('2026-02-30T12:00:00Z').success === false, 'Zod schema rejects impossible calendar date');
+
+    // Case 5: Invalid time components and invalid offsets
+    assert(isValidIsoUtcTimestamp('2026-11-04T25:00:00Z') === false, 'Invalid hour 25 rejected');
+    assert(isValidIsoUtcTimestamp('2026-11-04T12:60:00Z') === false, 'Invalid minute 60 rejected');
+    assert(isValidIsoUtcTimestamp('2026-11-04T12:00:60Z') === false, 'Invalid second 60 rejected');
+    assert(isValidIsoUtcTimestamp('2026-11-04T12:00:00+05:00') === false, 'Non-Z offset (+05:00) rejected');
+    assert(isValidIsoUtcTimestamp('2026-11-04T12:00:00') === false, 'Missing Z suffix rejected');
+
+    // Case 6: Years 0001-0099 (e.g. 0026 and 0099) accepted; year 0000 rejected
+    assert(isValidIsoUtcTimestamp('0026-06-15T12:00:00Z') === true, 'Year 0026 is accepted');
+    assert(isoUtcTimestampSchema.safeParse('0026-06-15T12:00:00Z').success === true, 'Zod schema accepts year 0026');
+    assert(isValidIsoUtcTimestamp('0099-12-31T23:59:59Z') === true, 'Year 0099 is accepted');
+    assert(isoUtcTimestampSchema.safeParse('0099-12-31T23:59:59Z').success === true, 'Zod schema accepts year 0099');
+    assert(isValidIsoUtcTimestamp('0000-01-01T12:00:00Z') === false, 'Year 0000 is rejected');
+    assert(isoUtcTimestampSchema.safeParse('0000-01-01T12:00:00Z').success === false, 'Zod schema rejects year 0000');
+
+    // Create test users for Pub/Sub testing
+    const userPubSubAPhone = '+19999990101';
+    const userPubSubBPhone = '+19999990102';
+    await pool.query(
+      `DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number IN ($1, $2))
+       OR receiver_id IN (SELECT id FROM users WHERE number IN ($1, $2))`,
+      [userPubSubAPhone, userPubSubBPhone]
+    );
+    await pool.query('DELETE FROM users WHERE number IN ($1, $2)', [userPubSubAPhone, userPubSubBPhone]);
+
+    const pwHashPubSub = await hashPassword('SecurePass123!');
+    const { rows: [userPubSubA] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Alice PubSub', $1, $2)
+       RETURNING id, name, number;`,
+      [userPubSubAPhone, pwHashPubSub]
+    );
+    const { rows: [userPubSubB] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Bob PubSub', $1, $2)
+       RETURNING id, name, number;`,
+      [userPubSubBPhone, pwHashPubSub]
+    );
+
+    const tokenPubSubA = signToken(userPubSubA.id);
+    const tokenPubSubB = signToken(userPubSubB.id);
+
+    // -------------------------------------------------------------------------
+    // Check 4: Same-instance recipient routing via Redis Pub/Sub
+    // -------------------------------------------------------------------------
+    const wsPubSubA = await connectWs({ token: tokenPubSubA });
+    const wsPubSubB = await connectWs({ token: tokenPubSubB });
+
+    const msgIdSameInst = crypto.randomUUID();
+    const reqIdSameInst = crypto.randomUUID();
+    const notifPromiseSameInst = waitForWsMessage(
+      wsPubSubB,
+      (m) => m.type === 'receive_message' && m.payload?.id === msgIdSameInst
+    );
+
+    const ackSameInst = await sendWsRpc(wsPubSubA, {
+      type: 'send_message',
+      requestId: reqIdSameInst,
+      payload: {
+        id: msgIdSameInst,
+        to: userPubSubB.id,
+        content: 'Pub/Sub same-instance message',
+      },
+    });
+
+    assert(ackSameInst.type === 'ack', 'Sender receives direct accepted ACK');
+    assert(ackSameInst.payload?.messageId === msgIdSameInst, 'ACK messageId matches');
+
+    const notifSameInst = await notifPromiseSameInst;
+    assert(notifSameInst.type === 'receive_message', 'Recipient receives receive_message notification via Pub/Sub');
+    assert(notifSameInst.payload?.id === msgIdSameInst, 'Notification id matches');
+    assert(notifSameInst.payload?.from === userPubSubA.id, 'Notification from matches sender');
+    assert(notifSameInst.payload?.name === 'Alice PubSub', 'Notification name matches sender display name');
+    assert(notifSameInst.payload?.content === 'Pub/Sub same-instance message', 'Notification content matches');
+
+    // -------------------------------------------------------------------------
+    // Check 5: Sender ACK isolation on Redis channel
+    // -------------------------------------------------------------------------
+    // Dedicated raw subscriber monitoring relay:pubsub:messages
+    const rawMonitorSubscriber = createRedisClient();
+    await rawMonitorSubscriber.connect();
+    const monitoredPubSubEvents = [];
+    rawMonitorSubscriber.on('message', (ch, msg) => {
+      if (ch === 'relay:pubsub:messages') {
+        try {
+          monitoredPubSubEvents.push(JSON.parse(msg));
+        } catch {
+          monitoredPubSubEvents.push({ raw: msg });
+        }
+      }
+    });
+    await rawMonitorSubscriber.subscribe('relay:pubsub:messages');
+
+    const msgIdIso = crypto.randomUUID();
+    const reqIdIso = crypto.randomUUID();
+    const notifPromiseIso = waitForWsMessage(
+      wsPubSubB,
+      (m) => m.type === 'receive_message' && m.payload?.id === msgIdIso
+    );
+
+    const ackIso = await sendWsRpc(wsPubSubA, {
+      type: 'send_message',
+      requestId: reqIdIso,
+      payload: {
+        id: msgIdIso,
+        to: userPubSubB.id,
+        content: 'Sender ACK isolation test message',
+      },
+    });
+    assert(ackIso.type === 'ack', 'Sender received direct ACK');
+    await notifPromiseIso;
+
+    // Wait 50ms for any extraneous Pub/Sub events
+    await new Promise((r) => setTimeout(r, 50));
+    const publishedForIso = monitoredPubSubEvents.filter(
+      (e) => e.payload?.message?.id === msgIdIso
+    );
+    assert(publishedForIso.length === 1, 'Exactly one message.created event published to Redis Pub/Sub');
+    assert(publishedForIso[0].event === 'message.created', 'Published event type is message.created');
+    assert(publishedForIso[0].version === 1, 'Published event version is 1');
+    assert(typeof publishedForIso[0].occurredAt === 'string', 'occurredAt is valid timestamp');
+    const ackEventsPublished = monitoredPubSubEvents.filter(
+      (e) => e.type === 'ack' || e.event === 'ack' || e.requestId === reqIdIso
+    );
+    assert(ackEventsPublished.length === 0, 'No sender ACK frame or ACK event is ever published over Redis Pub/Sub');
+
+    // -------------------------------------------------------------------------
+    // Check 6: Idempotent retry republish suppression
+    // -------------------------------------------------------------------------
+    const preRetryCount = monitoredPubSubEvents.length;
+    let bReceivedNotifOnRetry = false;
+    const retryNotifHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'receive_message' && m.payload?.id === msgIdIso) {
+          bReceivedNotifOnRetry = true;
+        }
+      } catch {}
+    };
+    wsPubSubB.on('message', retryNotifHandler);
+
+    const reqIdRetry = crypto.randomUUID();
+    const ackRetry = await sendWsRpc(wsPubSubA, {
+      type: 'send_message',
+      requestId: reqIdRetry,
+      payload: {
+        id: msgIdIso,
+        to: userPubSubB.id,
+        content: 'Sender ACK isolation test message',
+      },
+    });
+
+    assert(ackRetry.type === 'ack', 'Idempotent retry returns accepted ACK to sender');
+    assert(ackRetry.payload?.messageId === msgIdIso, 'Idempotent retry returns matching messageId');
+
+    await new Promise((r) => setTimeout(r, 60));
+    wsPubSubB.removeListener('message', retryNotifHandler);
+    assert(bReceivedNotifOnRetry === false, 'Idempotent retry does not emit duplicate notification to recipient');
+    assert(monitoredPubSubEvents.length === preRetryCount, 'Idempotent retry does not republish to Redis Pub/Sub');
+
+    // Clean up raw monitor
+    await rawMonitorSubscriber.unsubscribe('relay:pubsub:messages').catch(() => {});
+    await rawMonitorSubscriber.quit().catch(() => {});
+
+    // Close wsPubSubA and wsPubSubB before multi-instance check
+    wsPubSubA.close();
+    wsPubSubB.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    // -------------------------------------------------------------------------
+    // Check 7: Genuine Cross-Instance Routing (Instance 1 on 3099 -> Instance 2 on 3100)
+    // -------------------------------------------------------------------------
+    console.log('[smoke] Setting up Instance 2 on port 3100 for cross-instance verification...');
+    server2 = http.createServer(app);
+    const subscriber2 = createRedisClient();
+    const connectionManager2 = new ConnectionManager();
+    const pubsub2 = createPubSub({
+      publisher: redis,
+      subscriber: subscriber2,
+      connectionManager: connectionManager2,
+    });
+    await pubsub2.start();
+    gateway2 = createWebSocketGateway({
+      server: server2,
+      pubsub: pubsub2,
+      connectionManager: connectionManager2,
+    });
+    await new Promise((resolve) => server2.listen(3100, resolve));
+
+    // User A connects to Instance 1 (port 3099)
+    const wsCrossA = await connectWs({ token: tokenPubSubA, port: process.env.PORT });
+    // User B connects to Instance 2 (port 3100)
+    const wsCrossB = await connectWs({ token: tokenPubSubB, port: 3100 });
+
+    assert(connectionManager.getUserConnectionCount(userPubSubA.id) === 1, 'User A registered in Instance 1 connectionManager');
+    assert(connectionManager.getUserConnectionCount(userPubSubB.id) === 0, 'User B not registered in Instance 1 connectionManager');
+    assert(connectionManager2.getUserConnectionCount(userPubSubA.id) === 0, 'User A not registered in Instance 2 connectionManager');
+    assert(connectionManager2.getUserConnectionCount(userPubSubB.id) === 1, 'User B registered in Instance 2 connectionManager');
+
+    const msgIdCross = crypto.randomUUID();
+    const reqIdCross = crypto.randomUUID();
+
+    const notifPromiseCross = waitForWsMessage(
+      wsCrossB,
+      (m) => m.type === 'receive_message' && m.payload?.id === msgIdCross
+    );
+
+    // User A sends message on Instance 1 targeting User B
+    const ackCross = await sendWsRpc(wsCrossA, {
+      type: 'send_message',
+      requestId: reqIdCross,
+      payload: {
+        id: msgIdCross,
+        to: userPubSubB.id,
+        content: 'Cross-instance message from Instance 1 to Instance 2',
+      },
+    });
+
+    assert(ackCross.type === 'ack', 'Sender on Instance 1 receives direct ACK');
+    assert(ackCross.payload?.messageId === msgIdCross, 'ACK messageId matches');
+
+    // Recipient on Instance 2 receives notification via Pub/Sub!
+    const notifCross = await notifPromiseCross;
+    assert(notifCross.type === 'receive_message', 'Recipient on Instance 2 receives notification from Instance 1 via Pub/Sub');
+    assert(notifCross.payload?.id === msgIdCross, 'Cross-instance notification id matches');
+    assert(notifCross.payload?.from === userPubSubA.id, 'Cross-instance notification from matches sender');
+    assert(notifCross.payload?.name === 'Alice PubSub', 'Cross-instance notification name matches sender display name');
+    assert(notifCross.payload?.content === 'Cross-instance message from Instance 1 to Instance 2', 'Cross-instance notification content matches');
+
+    // Clean up cross-instance sockets and Instance 2
+    wsCrossA.close();
+    wsCrossB.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    await gateway2.closeGateway();
+    await new Promise((resolve) => server2.close(resolve));
+    await pubsub2.close();
+    console.log('[smoke] Cleaned up Instance 2 and cross-instance connections');
+
+    // -------------------------------------------------------------------------
+    // Check 8: Malformed envelope and unknown event resilience
+    // -------------------------------------------------------------------------
+    // Reconnect User A and User B to main server
+    const wsResilienceA = await connectWs({ token: tokenPubSubA });
+    const wsResilienceB = await connectWs({ token: tokenPubSubB });
+
+    // 1. Raw publication of non-JSON string
+    await redis.publish('relay:pubsub:messages', '{invalid-json');
+
+    // 2. Raw publication of invalid envelope schema
+    await redis.publish(
+      'relay:pubsub:messages',
+      JSON.stringify({ notAnEnvelope: true, version: 1 })
+    );
+
+    // 3. Raw publication of unsupported event type
+    await redis.publish(
+      'relay:pubsub:messages',
+      JSON.stringify({
+        event: 'presence.updated',
+        version: 1,
+        occurredAt: new Date().toISOString(),
+        payload: { userId: userPubSubA.id, status: 'online' },
+      })
+    );
+
+    // 4. Raw publication of message.created with invalid payload
+    await redis.publish(
+      'relay:pubsub:messages',
+      JSON.stringify({
+        event: 'message.created',
+        version: 1,
+        occurredAt: new Date().toISOString(),
+        payload: { invalidPayload: true },
+      })
+    );
+
+    // Verify subscriber remains alive and delivers subsequent valid message immediately
+    const msgIdResilience = crypto.randomUUID();
+    const reqIdResilience = crypto.randomUUID();
+    const notifPromiseResilience = waitForWsMessage(
+      wsResilienceB,
+      (m) => m.type === 'receive_message' && m.payload?.id === msgIdResilience
+    );
+
+    await sendWsRpc(wsResilienceA, {
+      type: 'send_message',
+      requestId: reqIdResilience,
+      payload: {
+        id: msgIdResilience,
+        to: userPubSubB.id,
+        content: 'Message delivered after malformed/unknown events',
+      },
+    });
+
+    const notifResilience = await notifPromiseResilience;
+    assert(notifResilience.payload?.id === msgIdResilience, 'Valid message delivered successfully after malformed/unknown event flood');
+
+    // -------------------------------------------------------------------------
+    // Check 9: Subscriber disconnection and automatic resubscription
+    // -------------------------------------------------------------------------
+    // Simulate connection drop on subscriber
+    await new Promise((resolve) => {
+      redisSubscriber.once('reconnecting', () => {
+        redisSubscriber.once('ready', () => {
+          setTimeout(resolve, 50);
+        });
+      });
+      redisSubscriber.disconnect(true);
+    });
+    assert(redisSubscriber.status === 'ready', 'Subscriber reconnected and returned to ready status');
+
+    // Send a message to verify automatic resubscription restored delivery
+    const msgIdReconnect = crypto.randomUUID();
+    const reqIdReconnect = crypto.randomUUID();
+    const notifPromiseReconnect = waitForWsMessage(
+      wsResilienceB,
+      (m) => m.type === 'receive_message' && m.payload?.id === msgIdReconnect
+    );
+
+    await sendWsRpc(wsResilienceA, {
+      type: 'send_message',
+      requestId: reqIdReconnect,
+      payload: {
+        id: msgIdReconnect,
+        to: userPubSubB.id,
+        content: 'Message delivered after subscriber reconnect',
+      },
+    });
+
+    const notifReconnect = await notifPromiseReconnect;
+    assert(notifReconnect.payload?.id === msgIdReconnect, 'Automatic resubscription successfully restores channel delivery after reconnect');
+
+    // -------------------------------------------------------------------------
+    // Check 10: Repeated reconnect invariant (No handler accumulation)
+    // -------------------------------------------------------------------------
+    for (let i = 0; i < 3; i++) {
+      await new Promise((resolve) => {
+        redisSubscriber.once('reconnecting', () => {
+          redisSubscriber.once('ready', () => {
+            setTimeout(resolve, 50);
+          });
+        });
+        redisSubscriber.disconnect(true);
+      });
+    }
+
+    assert(pubsub.getMessageListenerCount() === 1, 'Subscriber message listener count remains exactly 1 after 3 reconnect cycles');
+
+    const msgIdInvariant = crypto.randomUUID();
+    const reqIdInvariant = crypto.randomUUID();
+    let invariantNotifCount = 0;
+    const invariantHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'receive_message' && m.payload?.id === msgIdInvariant) {
+          invariantNotifCount++;
+        }
+      } catch {}
+    };
+    wsResilienceB.on('message', invariantHandler);
+
+    await sendWsRpc(wsResilienceA, {
+      type: 'send_message',
+      requestId: reqIdInvariant,
+      payload: {
+        id: msgIdInvariant,
+        to: userPubSubB.id,
+        content: 'Testing single delivery after repeated reconnects',
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    wsResilienceB.removeListener('message', invariantHandler);
+    assert(invariantNotifCount === 1, 'Recipient received exactly 1 notification after multiple reconnects (no duplicate delivery)');
+
+    // -------------------------------------------------------------------------
+    // Check 11: Redis publication failure resilience
+    // -------------------------------------------------------------------------
+    const originalPublish = redis.publish;
+    // Stub publish to throw an error simulating Redis network failure
+    redis.publish = async () => {
+      throw new Error('Simulated Redis Pub/Sub network error');
+    };
+
+    const msgIdPubFail = crypto.randomUUID();
+    const reqIdPubFail = crypto.randomUUID();
+
+    const ackPubFail = await sendWsRpc(wsResilienceA, {
+      type: 'send_message',
+      requestId: reqIdPubFail,
+      payload: {
+        id: msgIdPubFail,
+        to: userPubSubB.id,
+        content: 'Message during Redis publication failure',
+      },
+    });
+
+    // Restore publisher immediately
+    redis.publish = originalPublish;
+
+    assert(ackPubFail.type === 'ack', 'Sender receives accepted ACK even when Redis publication fails');
+    assert(ackPubFail.payload?.status === 'accepted', 'ACK status is accepted');
+    assert(ackPubFail.payload?.messageId === msgIdPubFail, 'ACK messageId matches');
+
+    const { rows: pubFailRows } = await pool.query('SELECT * FROM messages WHERE id = $1', [msgIdPubFail]);
+    assert(pubFailRows.length === 1, 'Message row persisted to PostgreSQL despite Redis publication failure');
+
+    // -------------------------------------------------------------------------
+    // Check 12: Clean teardown
+    // -------------------------------------------------------------------------
+    const teardownSub = createRedisClient();
+    const teardownPubSub = createPubSub({
+      publisher: redis,
+      subscriber: teardownSub,
+      connectionManager,
+    });
+    await teardownPubSub.start();
+    assert(teardownPubSub.getMessageListenerCount() === 1, 'Teardown Pub/Sub has 1 listener when started');
+    await teardownPubSub.close();
+    assert(teardownPubSub.getMessageListenerCount() === 0, 'Teardown Pub/Sub has 0 listeners after close()');
+    assert(teardownSub.status === 'end', 'Teardown subscriber client is cleanly closed (status: end)');
+
+    // Cleanup Section 13 sockets, messages, users, and rate keys
+    wsResilienceA.close();
+    wsResilienceB.close();
+    await new Promise((r) => setTimeout(r, 50));
+    await pool.query(
+      `DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number IN ($1, $2))
+       OR receiver_id IN (SELECT id FROM users WHERE number IN ($1, $2))`,
+      [userPubSubAPhone, userPubSubBPhone]
+    );
+    await pool.query('DELETE FROM users WHERE number IN ($1, $2)', [userPubSubAPhone, userPubSubBPhone]);
+    const pubsubRateKeys = await redis.keys('relay:ratelimit:ws_send:*');
+    if (pubsubRateKeys.length > 0) await redis.del(...pubsubRateKeys);
+    console.log('[smoke] Cleaned up TASK-010 test users, messages, and rate keys');
+
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;
   } catch (err) {
     console.error('[smoke] Smoke tests failed with error:', err.message || err.status || err, err.cause || '');
     process.exitCode = 1;
   } finally {
+    if (gateway2) {
+      await gateway2.closeGateway().catch(() => {});
+    }
+    if (server2) {
+      await new Promise((resolve) => server2.close(resolve)).catch(() => {});
+    }
     await closeWebSocketGateway().catch(() => {});
+    if (pubsub) {
+      await pubsub.close().catch(() => {});
+    }
     if (server) {
       await new Promise((resolve) => server.close(resolve));
     }

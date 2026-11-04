@@ -12,17 +12,21 @@ import {
   formatWsError,
   sendMessagePayloadSchema,
   formatWsAck,
-  formatWsReceiveMessage,
 } from './validator.js';
+import { sendWsSafe } from './send.js';
 import { messagesService } from '../modules/messages/service.js';
 import { usersService } from '../modules/users/service.js';
 import { AppError } from '../core/errors/appError.js';
 import { ERROR_CODES } from '../core/errors/errorCodes.js';
 
+export { sendWsSafe };
+
 let wss = null;
 let isShuttingDown = false;
 let currentServer = null;
 let currentUpgradeHandler = null;
+let currentPubSub = null;
+let currentCloseGateway = null;
 
 /**
  * Rejects an HTTP upgrade request before switching protocols.
@@ -45,51 +49,41 @@ function rejectUpgrade(socket, statusCode, statusText, headers = {}) {
 }
 
 /**
- * Safely sends a frame over a WebSocket, handling socket readyState, synchronous exceptions,
- * and asynchronous delivery errors without throwing.
- *
- * @param {import('ws').WebSocket} ws
- * @param {string} frameString - Serialized frame
- * @returns {boolean} True if write was initiated; false otherwise
- */
-export function sendWsSafe(ws, frameString) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    return false;
-  }
-  try {
-    ws.send(frameString, (err) => {
-      if (err) {
-        logger.warn({ err: err.message, connectionId: ws.id }, 'Async WebSocket send error');
-      }
-    });
-    return true;
-  } catch (err) {
-    logger.warn({ err: err.message, connectionId: ws.id }, 'Sync WebSocket send error');
-    return false;
-  }
-}
-
-/**
  * Creates and mounts the WebSocket gateway on the existing HTTP server.
  *
  * @param {Object} options
  * @param {import('http').Server} options.server - The shared Node HTTP server
+ * @param {Object} [options.pubsub=null] - Pub/Sub manager instance for distributed notifications
+ * @param {Object} [options.connectionManager=connectionManager] - ConnectionManager instance
  * @returns {WebSocketServer}
  */
-export function createWebSocketGateway({ server }) {
-  isShuttingDown = false;
+export function createWebSocketGateway({
+  server,
+  pubsub = null,
+  connectionManager: cm = connectionManager,
+}) {
+  let isInstanceShuttingDown = false;
+  currentPubSub = pubsub;
 
-  if (currentServer && currentUpgradeHandler) {
+  const isPrimary = !currentServer || currentServer === server;
+
+  if (isPrimary && currentUpgradeHandler) {
     currentServer.removeListener('upgrade', currentUpgradeHandler);
   }
-  currentServer = server;
+  if (isPrimary) {
+    currentServer = server;
+    isShuttingDown = false;
+  }
 
-  wss = new WebSocketServer({
+  const localWss = new WebSocketServer({
     noServer: true,
     maxPayload: env.WS_MAX_FRAME_BYTES,
   });
+  if (isPrimary) {
+    wss = localWss;
+  }
 
-  currentUpgradeHandler = async (req, socket, head) => {
+  const upgradeHandler = async (req, socket, head) => {
     // 1. Enforce handshake timeout: destroy raw socket if handshake hangs
     const onTimeout = () => {
       logger.warn('WebSocket handshake timed out; destroying socket');
@@ -105,7 +99,7 @@ export function createWebSocketGateway({ server }) {
 
     try {
       // 2. Reject new upgrades if server is shutting down
-      if (isShuttingDown) {
+      if (isInstanceShuttingDown || (isPrimary && isShuttingDown)) {
         cleanupTimeout();
         return rejectUpgrade(socket, 503, 'Service Unavailable');
       }
@@ -151,7 +145,7 @@ export function createWebSocketGateway({ server }) {
       }
 
       // 7. Enforce simultaneous IP connection cap (max 20 per IP)
-      if (connectionManager.getIpConnectionCount(clientIp) >= env.WS_MAX_CONNECTIONS_PER_IP) {
+      if (cm.getIpConnectionCount(clientIp) >= env.WS_MAX_CONNECTIONS_PER_IP) {
         cleanupTimeout();
         return rejectUpgrade(socket, 429, 'Too Many Requests');
       }
@@ -211,15 +205,15 @@ export function createWebSocketGateway({ server }) {
       }
 
       // 12. Enforce simultaneous user connection cap (max 5 per user)
-      if (connectionManager.getUserConnectionCount(userId) >= env.WS_MAX_CONNECTIONS_PER_USER) {
+      if (cm.getUserConnectionCount(userId) >= env.WS_MAX_CONNECTIONS_PER_USER) {
         cleanupTimeout();
         return rejectUpgrade(socket, 429, 'Too Many Requests');
       }
 
       // 13. All pre-upgrade checks passed: complete upgrade
       cleanupTimeout();
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        wss.emit('connection', ws, req, authContext, clientIp);
+      localWss.handleUpgrade(req, socket, head, (ws) => {
+        localWss.emit('connection', ws, req, authContext, clientIp);
       });
     } catch (err) {
       cleanupTimeout();
@@ -228,10 +222,11 @@ export function createWebSocketGateway({ server }) {
     }
   };
 
+  currentUpgradeHandler = upgradeHandler;
   server.on('upgrade', currentUpgradeHandler);
 
   // Connection lifecycle and event dispatch
-  wss.on('connection', (ws, req, authContext, clientIp) => {
+  localWss.on('connection', (ws, req, authContext, clientIp) => {
     // Assign connection ID and metadata
     ws.id = crypto.randomUUID();
     ws.userId = authContext.userId;
@@ -250,7 +245,7 @@ export function createWebSocketGateway({ server }) {
         ws.expiryTimer = null;
       }
 
-      connectionManager.unregister(ws);
+      cm.unregister(ws);
     };
 
     ws.on('close', cleanup);
@@ -259,8 +254,8 @@ export function createWebSocketGateway({ server }) {
       cleanup();
     });
 
-    // Register socket in local connection manager
-    connectionManager.register(ws);
+    // Register socket in connection manager
+    cm.register(ws);
 
     // Schedule socket closure at JWT expiry
     const msUntilExpiry = authContext.exp * 1000 - Date.now();
@@ -416,8 +411,8 @@ export function createWebSocketGateway({ server }) {
             })
           );
 
-          // 5. Notify local recipient socket(s) on same instance (if not an idempotent duplicate)
-          // Recipient notification proceeds even if sender disconnected or ACK failed
+          // 5. Publish to Redis Pub/Sub if not an idempotent duplicate
+          // Recipient delivery proceeds via Pub/Sub subscriber across instances (including same instance)
           if (!isDuplicate) {
             // Resolve sender display name with safe fallback
             if (!ws.userName) {
@@ -433,17 +428,24 @@ export function createWebSocketGateway({ server }) {
               }
             }
 
-            const notificationFrame = formatWsReceiveMessage({
-              id: message.id,
-              from: message.senderId,
-              name: ws.userName,
-              content: message.content,
-              createdAt: message.createdAt,
-            });
-
-            const recipientSockets = connectionManager.getUserConnections(to);
-            for (const recipientWs of recipientSockets) {
-              sendWsSafe(recipientWs, notificationFrame);
+            if (currentPubSub) {
+              try {
+                await currentPubSub.publishMessageCreated({
+                  recipientUserId: to,
+                  message: {
+                    id: message.id,
+                    from: message.senderId,
+                    name: ws.userName,
+                    content: message.content,
+                    createdAt: message.createdAt,
+                  },
+                });
+              } catch (pubErr) {
+                logger.error(
+                  { err: pubErr.message, messageId: message.id, recipientUserId: to },
+                  'Failed to publish message_created to Pub/Sub'
+                );
+              }
             }
           }
 
@@ -468,61 +470,78 @@ export function createWebSocketGateway({ server }) {
     });
   });
 
-  return wss;
+  const closeGatewayInstance = async (gracePeriodMs = 2000) => {
+    isInstanceShuttingDown = true;
+    if (isPrimary) {
+      isShuttingDown = true;
+    }
+    logger.info('Closing WebSocket gateway and active connections...');
+
+    const activeSockets = cm.getAllConnections();
+
+    // 1. Send close code 1001 to active sockets
+    for (const ws of activeSockets) {
+      try {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close(1001, 'Server shutting down');
+        }
+      } catch {}
+    }
+
+    // 2. Wait for a bounded grace period
+    const boundedGrace = Math.min(Math.max(100, gracePeriodMs), 3000);
+    await new Promise((resolve) => setTimeout(resolve, boundedGrace));
+
+    // 3. Terminate any remaining open sockets
+    for (const ws of activeSockets) {
+      if (ws.readyState !== WebSocket.CLOSED) {
+        try {
+          ws.terminate();
+        } catch {}
+      }
+    }
+
+    // 4. Clear registry state
+    cm.clear();
+
+    // 5. Close underlying WebSocket server
+    await new Promise((resolve) => {
+      localWss.close(() => resolve());
+    });
+
+    if (server && upgradeHandler) {
+      server.removeListener('upgrade', upgradeHandler);
+    }
+
+    if (isPrimary) {
+      currentCloseGateway = null;
+      currentPubSub = null;
+      wss = null;
+      currentServer = null;
+      currentUpgradeHandler = null;
+    }
+
+    logger.info('WebSocket gateway shutdown complete');
+  };
+
+  localWss.closeGateway = closeGatewayInstance;
+  if (isPrimary) {
+    currentCloseGateway = closeGatewayInstance;
+  }
+
+  return localWss;
 }
 
 /**
- * Gracefully shuts down the WebSocket gateway.
+ * Gracefully shuts down the current/default WebSocket gateway.
  *
  * @param {number} [gracePeriodMs=2000] - Grace period before forcefully terminating sockets
  * @returns {Promise<void>}
  */
 export async function closeWebSocketGateway(gracePeriodMs = 2000) {
-  isShuttingDown = true;
-
-  if (!wss) {
+  if (currentCloseGateway) {
+    await currentCloseGateway(gracePeriodMs);
+  } else {
     connectionManager.clear();
-    return;
   }
-
-  logger.info('Closing WebSocket gateway and active connections...');
-
-  const activeSockets = connectionManager.getAllConnections();
-
-  // 1. Send close code 1001 to active sockets
-  for (const ws of activeSockets) {
-    try {
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        ws.close(1001, 'Server shutting down');
-      }
-    } catch {}
-  }
-
-  // 2. Wait for a bounded grace period
-  const boundedGrace = Math.min(Math.max(100, gracePeriodMs), 3000);
-  await new Promise((resolve) => setTimeout(resolve, boundedGrace));
-
-  // 3. Terminate any remaining open sockets
-  for (const ws of activeSockets) {
-    if (ws.readyState !== WebSocket.CLOSED) {
-      try {
-        ws.terminate();
-      } catch {}
-    }
-  }
-
-  // 4. Clear registry state
-  connectionManager.clear();
-
-  // 5. Close underlying WebSocket server
-  await new Promise((resolve) => {
-    wss.close(() => resolve());
-  });
-
-  if (currentServer && currentUpgradeHandler) {
-    currentServer.removeListener('upgrade', currentUpgradeHandler);
-    currentUpgradeHandler = null;
-  }
-
-  logger.info('WebSocket gateway shutdown complete');
 }
