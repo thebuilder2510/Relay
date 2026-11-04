@@ -28,3 +28,13 @@ export const groupMemberParamsSchema = z.object({
   groupId: z.string({ required_error: 'groupId is required' }).uuid('Invalid groupId format'),
   userId: z.string({ required_error: 'userId is required' }).uuid('Invalid userId format'),
 });
+
+export const listGroupMessagesSchema = z.object({
+  limit: z.coerce
+    .number()
+    .int('Limit must be an integer')
+    .min(1, 'Limit must be at least 1')
+    .max(100, 'Limit cannot exceed 100')
+    .default(50),
+  before: z.string().optional(),
+});

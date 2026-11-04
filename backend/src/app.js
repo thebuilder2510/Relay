@@ -692,6 +692,74 @@ const openApiSpec = {
         },
       },
     },
+    '/api/v1/groups/{groupId}/messages': {
+      get: {
+        summary: 'List group message history with keyset pagination',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        parameters: [
+          {
+            name: 'groupId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+          {
+            name: 'limit',
+            in: 'query',
+            required: false,
+            schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+            description: 'Number of messages to return (1-100, default 50)',
+          },
+          {
+            name: 'before',
+            in: 'query',
+            required: false,
+            schema: { type: 'string' },
+            description: 'Opaque base64url keyset cursor for backward pagination',
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'List of messages with pagination metadata in chronological order',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    messages: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string', format: 'uuid' },
+                          groupId: { type: 'string', format: 'uuid' },
+                          senderId: { type: 'string', format: 'uuid' },
+                          content: { type: 'string' },
+                          createdAt: { type: 'string', format: 'date-time' },
+                        },
+                      },
+                    },
+                    page: {
+                      type: 'object',
+                      properties: {
+                        limit: { type: 'integer' },
+                        hasMore: { type: 'boolean' },
+                        nextBefore: { type: 'string', nullable: true },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '404': { description: 'Group not found or caller is not a member' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
   },
 };
 

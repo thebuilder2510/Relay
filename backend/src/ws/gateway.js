@@ -11,10 +11,12 @@ import {
   wsEnvelopeSchema,
   formatWsError,
   sendMessagePayloadSchema,
+  sendGroupMessagePayloadSchema,
   formatWsAck,
 } from './validator.js';
 import { sendWsSafe } from './send.js';
 import { messagesService } from '../modules/messages/service.js';
+import { groupsService } from '../modules/groups/service.js';
 import { usersService } from '../modules/users/service.js';
 import { AppError } from '../core/errors/appError.js';
 import { ERROR_CODES } from '../core/errors/errorCodes.js';
@@ -63,7 +65,6 @@ export function createWebSocketGateway({
   connectionManager: cm = connectionManager,
 }) {
   let isInstanceShuttingDown = false;
-  currentPubSub = pubsub;
 
   const isPrimary = !currentServer || currentServer === server;
 
@@ -72,6 +73,7 @@ export function createWebSocketGateway({
   }
   if (isPrimary) {
     currentServer = server;
+    currentPubSub = pubsub;
     isShuttingDown = false;
   }
 
@@ -222,8 +224,10 @@ export function createWebSocketGateway({
     }
   };
 
-  currentUpgradeHandler = upgradeHandler;
-  server.on('upgrade', currentUpgradeHandler);
+  if (isPrimary) {
+    currentUpgradeHandler = upgradeHandler;
+  }
+  server.on('upgrade', upgradeHandler);
 
   // Connection lifecycle and event dispatch
   localWss.on('connection', (ws, req, authContext, clientIp) => {
@@ -428,9 +432,10 @@ export function createWebSocketGateway({
               }
             }
 
-            if (currentPubSub) {
+            const activePubSub = pubsub || currentPubSub;
+            if (activePubSub) {
               try {
-                await currentPubSub.publishMessageCreated({
+                await activePubSub.publishMessageCreated({
                   recipientUserId: to,
                   message: {
                     id: message.id,
@@ -444,6 +449,138 @@ export function createWebSocketGateway({
                 logger.error(
                   { err: pubErr.message, messageId: message.id, recipientUserId: to },
                   'Failed to publish message_created to Pub/Sub'
+                );
+              }
+            }
+          }
+
+          return;
+        }
+
+        if (event.type === 'send_group_message') {
+          // 1. Strict validation of send_group_message payload
+          const payloadResult = sendGroupMessagePayloadSchema.safeParse(event.payload);
+          if (!payloadResult.success) {
+            const firstIssue =
+              payloadResult.error.issues[0]?.message || 'Invalid send_group_message payload';
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: 'VALIDATION_ERROR',
+                message: firstIssue,
+              })
+            );
+            return;
+          }
+
+          const { id, groupId, content } = payloadResult.data;
+
+          // 2. Shared Redis-backed user message-send rate limit: 30 sends per 60 seconds across direct and group
+          const rateKey = `relay:ratelimit:message_send:user:${ws.userId}`;
+          let rateCheck;
+          try {
+            rateCheck = await consumeRateLimit({
+              key: rateKey,
+              windowSeconds: 60,
+              maxRequests: 30,
+              dimensionName: 'message_send_user',
+            });
+          } catch (err) {
+            // Redis failure fails closed with DEPENDENCY_UNAVAILABLE
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+                message: 'Rate limiting dependency unavailable',
+              })
+            );
+            return;
+          }
+
+          if (!rateCheck.allowed) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.RATE_LIMITED,
+                message: 'Rate limit exceeded. Please try again later.',
+              })
+            );
+            return;
+          }
+
+          // 3. Persist group message with parent row locking, member authorization, and idempotency
+          let sendResult;
+          try {
+            sendResult = await groupsService.sendGroupMessage({
+              senderId: ws.userId,
+              id,
+              groupId,
+              content,
+            });
+          } catch (err) {
+            if (err instanceof AppError) {
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: err.code,
+                  message: err.message,
+                })
+              );
+            } else {
+              logger.error(
+                { err: err.message, requestId: event.requestId, senderId: ws.userId, groupId },
+                'Failed to persist group message'
+              );
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: ERROR_CODES.INTERNAL_ERROR,
+                  message: 'Internal server error',
+                })
+              );
+            }
+            return;
+          }
+
+          const { isDuplicate, message, recipientUserIds, groupName, senderName } = sendResult;
+
+          // 4. Send direct success ACK to sender on originating gateway
+          sendWsSafe(
+            ws,
+            formatWsAck({
+              requestId: event.requestId,
+              event: 'send_group_message',
+              status: 'accepted',
+              messageId: message.id,
+            })
+          );
+
+          // 5. Publish to Redis Pub/Sub if not an idempotent duplicate
+          if (!isDuplicate) {
+            const activePubSub = pubsub || currentPubSub;
+            if (activePubSub && recipientUserIds && recipientUserIds.length > 0) {
+              try {
+                await activePubSub.publishGroupMessageCreated({
+                  recipientUserIds,
+                  message: {
+                    id: message.id,
+                    groupId: message.groupId,
+                    groupName,
+                    from: message.senderId,
+                    name: senderName,
+                    content: message.content,
+                    createdAt: message.createdAt,
+                  },
+                });
+              } catch (pubErr) {
+                logger.error(
+                  { err: pubErr.message, messageId: message.id, groupId: message.groupId },
+                  'Failed to publish group_message_created to Pub/Sub'
                 );
               }
             }

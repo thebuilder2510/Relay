@@ -1,4 +1,5 @@
 import { groupsService } from './service.js';
+import { toGroupHistoryPageDto } from './dtos.js';
 
 export const groupsController = {
   /**
@@ -85,5 +86,19 @@ export const groupsController = {
       callerId: req.user.id,
     });
     return res.status(204).end();
+  },
+
+  /**
+   * GET /api/v1/groups/:groupId/messages
+   * List group messages with keyset pagination.
+   */
+  async listGroupMessages(req, res) {
+    const result = await groupsService.getGroupHistory({
+      groupId: req.params.groupId,
+      callerId: req.user.id,
+      limit: req.query.limit,
+      beforeCursor: req.query.before,
+    });
+    return res.status(200).json(toGroupHistoryPageDto(result));
   },
 };

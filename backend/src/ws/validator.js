@@ -39,6 +39,30 @@ export const sendMessagePayloadSchema = z
   .strict();
 
 /**
+ * Strict validation schema for inbound send_group_message payload.
+ * Enforces client-generated id, groupId UUID, and non-empty content <= 4000 Unicode characters.
+ * Does NOT trim content, preserving leading/trailing whitespace verbatim.
+ */
+export const sendGroupMessagePayloadSchema = z
+  .object({
+    id: z
+      .string({ required_error: 'id is required' })
+      .uuid('id must be a valid UUID'),
+    groupId: z
+      .string({ required_error: 'groupId is required' })
+      .uuid('groupId must be a valid UUID'),
+    content: z
+      .string({ required_error: 'content is required' })
+      .refine((val) => val.trim().length > 0, {
+        message: 'content cannot be empty or whitespace only',
+      })
+      .refine((val) => [...val].length <= 4000, {
+        message: 'content cannot exceed 4000 characters',
+      }),
+  })
+  .strict();
+
+/**
  * Formats an outbound acknowledgment frame.
  *
  * @param {Object} params
@@ -81,6 +105,42 @@ export function formatWsReceiveMessage({ id, from, name, content, createdAt }) {
     type: 'receive_message',
     payload: {
       id,
+      from,
+      name,
+      content,
+      createdAt,
+    },
+  });
+}
+
+/**
+ * Formats an outbound receive_group_message notification frame for recipients.
+ *
+ * @param {Object} params
+ * @param {string} params.id - Message UUID
+ * @param {string} params.groupId - Group UUID
+ * @param {string} params.groupName - Group display name
+ * @param {string} params.from - Sender user UUID
+ * @param {string} params.name - Sender display name
+ * @param {string} params.content - Message content
+ * @param {string} params.createdAt - ISO-8601 UTC creation timestamp
+ * @returns {string} Serialized JSON receive_group_message frame
+ */
+export function formatWsReceiveGroupMessage({
+  id,
+  groupId,
+  groupName,
+  from,
+  name,
+  content,
+  createdAt,
+}) {
+  return JSON.stringify({
+    type: 'receive_group_message',
+    payload: {
+      id,
+      groupId,
+      groupName,
       from,
       name,
       content,
@@ -187,6 +247,54 @@ export function formatPubSubMessageCreated({ recipientUserId, message }) {
       recipientUserId,
       message: {
         id: message.id,
+        from: message.from,
+        name: message.name,
+        content: message.content,
+        createdAt: message.createdAt,
+      },
+    },
+  });
+}
+
+/**
+ * Schema for the payload of a 'group_message.created' Redis Pub/Sub event.
+ */
+export const groupMessageCreatedPayloadSchema = z
+  .object({
+    recipientUserIds: z.array(z.string().uuid('recipientUserId must be a valid UUID')),
+    message: z
+      .object({
+        id: z.string().uuid('id must be a valid UUID'),
+        groupId: z.string().uuid('groupId must be a valid UUID'),
+        groupName: z.string(),
+        from: z.string().uuid('from must be a valid UUID'),
+        name: z.string(),
+        content: z.string().min(1),
+        createdAt: isoUtcTimestampSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
+/**
+ * Formats a versioned group_message.created Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {Array<string>} params.recipientUserIds - Target recipient user UUIDs
+ * @param {Object} params.message - Group message payload
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubGroupMessageCreated({ recipientUserIds, message }) {
+  return JSON.stringify({
+    event: 'group_message.created',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      recipientUserIds,
+      message: {
+        id: message.id,
+        groupId: message.groupId,
+        groupName: message.groupName,
         from: message.from,
         name: message.name,
         content: message.content,

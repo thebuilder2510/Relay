@@ -3,8 +3,11 @@ import { sendWsSafe } from './send.js';
 import {
   pubSubEnvelopeSchema,
   messageCreatedPayloadSchema,
+  groupMessageCreatedPayloadSchema,
   formatPubSubMessageCreated,
+  formatPubSubGroupMessageCreated,
   formatWsReceiveMessage,
+  formatWsReceiveGroupMessage,
 } from './validator.js';
 
 const CHANNEL_MESSAGES = 'relay:pubsub:messages';
@@ -44,39 +47,66 @@ export function createPubSub({ publisher, subscriber, connectionManager }) {
 
     const envelope = envResult.data;
 
-    if (envelope.event !== 'message.created') {
-      logger.warn(
-        { event: envelope.event },
-        'Unsupported Pub/Sub event type; ignoring'
-      );
-      return;
-    }
+    if (envelope.event === 'message.created') {
+      const payloadResult = messageCreatedPayloadSchema.safeParse(envelope.payload);
+      if (!payloadResult.success) {
+        logger.warn(
+          { issues: payloadResult.error.issues },
+          'Invalid message.created payload received; dropping'
+        );
+        return;
+      }
 
-    const payloadResult = messageCreatedPayloadSchema.safeParse(envelope.payload);
-    if (!payloadResult.success) {
-      logger.warn(
-        { issues: payloadResult.error.issues },
-        'Invalid message.created payload received; dropping'
-      );
-      return;
-    }
+      const { recipientUserId, message } = payloadResult.data;
 
-    const { recipientUserId, message } = payloadResult.data;
+      // Route to local sockets on this instance
+      const recipientSockets = connectionManager.getUserConnections(recipientUserId);
+      if (recipientSockets.length > 0) {
+        const frame = formatWsReceiveMessage({
+          id: message.id,
+          from: message.from,
+          name: message.name,
+          content: message.content,
+          createdAt: message.createdAt,
+        });
 
-    // Route to local sockets on this instance
-    const recipientSockets = connectionManager.getUserConnections(recipientUserId);
-    if (recipientSockets.length > 0) {
-      const frame = formatWsReceiveMessage({
+        for (const ws of recipientSockets) {
+          sendWsSafe(ws, frame);
+        }
+      }
+    } else if (envelope.event === 'group_message.created') {
+      const payloadResult = groupMessageCreatedPayloadSchema.safeParse(envelope.payload);
+      if (!payloadResult.success) {
+        logger.warn(
+          { issues: payloadResult.error.issues },
+          'Invalid group_message.created payload received; dropping'
+        );
+        return;
+      }
+
+      const { recipientUserIds, message } = payloadResult.data;
+      const frame = formatWsReceiveGroupMessage({
         id: message.id,
+        groupId: message.groupId,
+        groupName: message.groupName,
         from: message.from,
         name: message.name,
         content: message.content,
         createdAt: message.createdAt,
       });
 
-      for (const ws of recipientSockets) {
-        sendWsSafe(ws, frame);
+      for (const recipientUserId of recipientUserIds) {
+        const recipientSockets = connectionManager.getUserConnections(recipientUserId);
+        for (const ws of recipientSockets) {
+          sendWsSafe(ws, frame);
+        }
       }
+    } else {
+      logger.warn(
+        { event: envelope.event },
+        'Unsupported Pub/Sub event type; ignoring'
+      );
+      return;
     }
   }
 
@@ -144,6 +174,36 @@ export function createPubSub({ publisher, subscriber, connectionManager }) {
         logger.warn(
           { err: err.message, messageId: message.id, recipientUserId },
           'Failed to publish message.created to Redis Pub/Sub'
+        );
+      }
+    },
+
+    /**
+     * Publishes a group_message.created event to Redis Pub/Sub.
+     * Never throws; failures are logged so database commit and sender ACK remain unaffected.
+     *
+     * @param {Object} params
+     * @param {Array<string>} params.recipientUserIds - Target recipient user UUIDs
+     * @param {Object} params.message - Group message payload
+     * @returns {Promise<void>}
+     */
+    async publishGroupMessageCreated({ recipientUserIds, message }) {
+      try {
+        const payloadStr = formatPubSubGroupMessageCreated({ recipientUserIds, message });
+
+        if (publisher.status !== 'ready' && publisher.status !== 'connecting') {
+          await publisher.connect().catch(() => {});
+        }
+
+        await publisher.publish(CHANNEL_MESSAGES, payloadStr);
+        logger.debug(
+          { messageId: message.id, recipientCount: recipientUserIds.length },
+          'Published group_message.created to Redis Pub/Sub'
+        );
+      } catch (err) {
+        logger.error(
+          { err: err.message, messageId: message.id, recipientCount: recipientUserIds?.length },
+          'Failed to publish group_message.created to Redis Pub/Sub'
         );
       }
     },

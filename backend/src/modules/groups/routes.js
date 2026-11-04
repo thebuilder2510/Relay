@@ -6,11 +6,12 @@ import {
   updateRoleSchema,
   groupParamsSchema,
   groupMemberParamsSchema,
+  listGroupMessagesSchema,
 } from './validator.js';
 import { authenticate } from '../../core/middleware/authenticate.js';
 import { validateOrigin } from '../../core/middleware/csrf.js';
 import { authenticatedMutationLimiter } from '../../core/middleware/rateLimiter.js';
-import { validate, validateParams } from '../../core/middleware/validate.js';
+import { validate, validateParams, validateQuery } from '../../core/middleware/validate.js';
 import { asyncHandler } from '../../core/utils/asyncHandler.js';
 
 export const groupsRouter = Router();
@@ -38,6 +39,14 @@ groupsRouter.get(
   '/:groupId',
   validateParams(groupParamsSchema),
   asyncHandler(groupsController.getGroupDetails)
+);
+
+// GET /api/v1/groups/:groupId/messages - List group messages with keyset pagination
+groupsRouter.get(
+  '/:groupId/messages',
+  validateParams(groupParamsSchema),
+  validateQuery(listGroupMessagesSchema),
+  asyncHandler(groupsController.listGroupMessages)
 );
 
 // POST /api/v1/groups/:groupId/members - Add group member

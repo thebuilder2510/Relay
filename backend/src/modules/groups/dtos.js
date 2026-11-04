@@ -68,3 +68,42 @@ export function toMemberUpdatedDto(member) {
     },
   };
 }
+
+/**
+ * Converts a database group message row to a public GroupMessage DTO.
+ * Preserves the exact SQL UTC microsecond timestamp string.
+ *
+ * @param {Object} row
+ * @returns {Object} GroupMessage DTO
+ */
+export function toGroupMessageDto(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    groupId: row.groupId,
+    senderId: row.senderId,
+    content: row.content,
+    createdAt: row.createdAt,
+  };
+}
+
+/**
+ * Converts messages and pagination metadata to the canonical GroupHistory response DTO.
+ *
+ * @param {Object} params
+ * @param {Array<Object>} params.messages - Array of group message rows
+ * @param {number} params.limit - Requested page limit
+ * @param {boolean} params.hasMore - Whether more older messages exist
+ * @param {string|null} params.nextBefore - Keyset cursor for the next page, or null
+ * @returns {Object} GroupHistory response DTO
+ */
+export function toGroupHistoryPageDto({ messages, limit, hasMore, nextBefore }) {
+  return {
+    messages: messages.map(toGroupMessageDto),
+    page: {
+      limit,
+      hasMore,
+      nextBefore,
+    },
+  };
+}

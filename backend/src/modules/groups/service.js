@@ -3,6 +3,7 @@ import { env } from '../../config/env.js';
 import { groupsRepository } from './repository.js';
 import { AppError } from '../../core/errors/appError.js';
 import { ERROR_CODES } from '../../core/errors/errorCodes.js';
+import { decodeCursor, encodeCursor } from '../../core/utils/pagination.js';
 import {
   toGroupCreatedDto,
   toGroupListDto,
@@ -425,5 +426,157 @@ export const groupsService = {
     } finally {
       client.release();
     }
+  },
+
+  /**
+   * Send a group message within an atomic, serialized transaction.
+   *
+   * 1. Acquires row lock on the parent group (SELECT ... FOR UPDATE).
+   * 2. Checks active caller membership (throws 403 FORBIDDEN if not member).
+   * 3. Retrieves authoritative sender display name (throws 404 NOT_FOUND if missing).
+   * 4. Idempotently inserts message row (ON CONFLICT (id) DO NOTHING).
+   * 5. If duplicate, verifies senderId, groupId, and exact content match (throws 409 IDEMPOTENCY_CONFLICT if not).
+   * 6. Captures recipient user IDs at commit time.
+   * 7. Commits transaction.
+   *
+   * @param {Object} params
+   * @param {string} params.senderId - Sender UUID
+   * @param {string} params.id - Client-generated message UUID
+   * @param {string} params.groupId - Group UUID
+   * @param {string} params.content - Raw message content
+   * @returns {Promise<{ message: Object, isDuplicate: boolean, recipientUserIds: Array<string>, groupName: string, senderName: string }>}
+   */
+  async sendGroupMessage({ senderId, id, groupId, content }) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      // 1. Lock parent group row to serialize with concurrent membership mutations
+      const group = await groupsRepository.lockGroup(client, groupId);
+      if (!group) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Group not found');
+      }
+
+      // 2. Verify sender active membership
+      const membership = await groupsRepository.getMembership(client, groupId, senderId);
+      if (!membership) {
+        throw new AppError(
+          403,
+          ERROR_CODES.FORBIDDEN,
+          'You are not a member of this group'
+        );
+      }
+
+      // 3. Retrieve authoritative sender display name from database
+      const senderName = await groupsRepository.getUserName(client, senderId);
+      if (!senderName) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Sender user not found');
+      }
+
+      // 4. Idempotent insert with ON CONFLICT (id) DO NOTHING
+      let message = await groupsRepository.insertGroupMessage(client, {
+        id,
+        groupId,
+        senderId,
+        content,
+      });
+
+      let isDuplicate = false;
+      if (!message) {
+        // Row already existed; fetch existing message
+        const existing = await groupsRepository.getGroupMessageById(client, id);
+        if (!existing) {
+          throw new AppError(500, ERROR_CODES.INTERNAL_ERROR, 'Failed to resolve existing group message');
+        }
+
+        // Compare senderId, groupId, and exact raw content
+        if (
+          existing.senderId !== senderId ||
+          existing.groupId !== groupId ||
+          existing.content !== content
+        ) {
+          throw new AppError(
+            409,
+            ERROR_CODES.IDEMPOTENCY_CONFLICT,
+            'Message ID reuse with conflicting attributes'
+          );
+        }
+
+        message = existing;
+        isDuplicate = true;
+      }
+
+      // 5. Snapshot recipient user IDs at commit time (excluding sender)
+      let recipientUserIds = [];
+      if (!isDuplicate) {
+        recipientUserIds = await groupsRepository.getGroupRecipients(client, groupId, senderId);
+      }
+
+      await client.query('COMMIT');
+
+      return {
+        message,
+        isDuplicate,
+        recipientUserIds,
+        groupName: group.name,
+        senderName,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  },
+
+  /**
+   * Retrieve group message history with backward keyset pagination.
+   *
+   * @param {Object} params
+   * @param {string} params.groupId - Group UUID
+   * @param {string} params.callerId - Caller user UUID
+   * @param {number} [params.limit=50] - Number of items to return
+   * @param {string} [params.beforeCursor] - Keyset cursor
+   * @returns {Promise<{ messages: Array<Object>, limit: number, hasMore: boolean, nextBefore: string|null }>}
+   */
+  async getGroupHistory({ groupId, callerId, limit = 50, beforeCursor }) {
+    // Concealed 404 NOT_FOUND if group absent or caller not a member
+    const membership = await groupsRepository.getMembership(pool, groupId, callerId);
+    if (!membership) {
+      throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Group not found');
+    }
+
+    let before = null;
+    if (beforeCursor) {
+      before = decodeCursor(beforeCursor);
+    }
+
+    const rows = await groupsRepository.listGroupMessages({
+      groupId,
+      limit,
+      before,
+    });
+
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+
+    let nextBefore = null;
+    if (hasMore && pageRows.length > 0) {
+      const oldestRow = pageRows[pageRows.length - 1];
+      nextBefore = encodeCursor({
+        createdAt: oldestRow.createdAt,
+        id: oldestRow.id,
+      });
+    }
+
+    // Chronological order within page (ascending)
+    const chronologicalMessages = [...pageRows].reverse();
+
+    return {
+      messages: chronologicalMessages,
+      limit,
+      hasMore,
+      nextBefore,
+    };
   },
 };

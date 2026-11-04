@@ -16,7 +16,9 @@ const {
   isoUtcTimestampSchema,
   pubSubEnvelopeSchema,
   messageCreatedPayloadSchema,
+  groupMessageCreatedPayloadSchema,
   formatPubSubMessageCreated,
+  formatPubSubGroupMessageCreated,
 } = await import('../src/ws/validator.js');
 const { hashPassword, verifyPassword } = await import('../src/core/utils/password.js');
 const { signToken, verifyToken, extractTokenFromCookie } = await import('../src/core/utils/jwt.js');
@@ -2080,9 +2082,26 @@ async function runSmokeTests() {
       connectionManager: connectionManager2,
     });
     await pubsub2.start();
+
+    // Regression spy: Verify secondary direct messaging invokes injected Pub/Sub, not primary
+    let secondaryPubSubInvoked = false;
+    let primaryPubSubInvokedOnSecondarySend = false;
+    const realPubsub2Publish = pubsub2.publishMessageCreated.bind(pubsub2);
+    const spyPubsub2 = new Proxy(pubsub2, {
+      get(target, prop, receiver) {
+        if (prop === 'publishMessageCreated') {
+          return async (...args) => {
+            secondaryPubSubInvoked = true;
+            return realPubsub2Publish(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
     gateway2 = createWebSocketGateway({
       server: server2,
-      pubsub: pubsub2,
+      pubsub: spyPubsub2,
       connectionManager: connectionManager2,
     });
     await new Promise((resolve) => server2.listen(3100, resolve));
@@ -2126,6 +2145,47 @@ async function runSmokeTests() {
     assert(notifCross.payload?.from === userPubSubA.id, 'Cross-instance notification from matches sender');
     assert(notifCross.payload?.name === 'Alice PubSub', 'Cross-instance notification name matches sender display name');
     assert(notifCross.payload?.content === 'Cross-instance message from Instance 1 to Instance 2', 'Cross-instance notification content matches');
+
+    // Regression check: Send a real send_message command through secondary gateway
+    const realPrimaryPublish = pubsub.publishMessageCreated.bind(pubsub);
+    pubsub.publishMessageCreated = async (...args) => {
+      primaryPubSubInvokedOnSecondarySend = true;
+      return realPrimaryPublish(...args);
+    };
+
+    const msgIdSecToPrim = crypto.randomUUID();
+    const reqIdSecToPrim = crypto.randomUUID();
+    const notifPromiseSecToPrim = waitForWsMessage(
+      wsCrossA,
+      (m) => m.type === 'receive_message' && m.payload?.id === msgIdSecToPrim
+    );
+
+    // User B sends real send_message command through secondary gateway (port 3100) targeting User A
+    const ackSecToPrim = await sendWsRpc(wsCrossB, {
+      type: 'send_message',
+      requestId: reqIdSecToPrim,
+      payload: {
+        id: msgIdSecToPrim,
+        to: userPubSubA.id,
+        content: 'Direct message from secondary gateway to primary gateway',
+      },
+    });
+
+    assert(ackSecToPrim.type === 'ack', 'Sender on Instance 2 receives direct ACK');
+    assert(ackSecToPrim.payload?.messageId === msgIdSecToPrim, 'ACK messageId matches');
+
+    // Verify recipient on Instance 1 receives message via Pub/Sub
+    const notifSecToPrim = await notifPromiseSecToPrim;
+    assert(notifSecToPrim.type === 'receive_message', 'Recipient on Instance 1 receives message sent from Instance 2');
+    assert(notifSecToPrim.payload?.id === msgIdSecToPrim, 'Notification id matches');
+    assert(notifSecToPrim.payload?.content === 'Direct message from secondary gateway to primary gateway', 'Notification content matches');
+
+    // Verify injected secondary Pub/Sub was invoked and primary was not used
+    assert(secondaryPubSubInvoked === true, 'Injected secondary Pub/Sub was invoked by secondary gateway send_message');
+    assert(primaryPubSubInvokedOnSecondarySend === false, 'Primary Pub/Sub was not incorrectly used for secondary gateway send_message');
+
+    // Restore primary Pub/Sub method
+    pubsub.publishMessageCreated = realPrimaryPublish;
 
     // Clean up cross-instance sockets and Instance 2
     wsCrossA.close();
@@ -2810,6 +2870,842 @@ async function runSmokeTests() {
     const groupRateKeys = await redis.keys('relay:ratelimit:mutation:*');
     if (groupRateKeys.length > 0) await redis.del(...groupRateKeys);
     console.log('[smoke] Cleaned up Section 14 test users, groups, and rate keys');
+
+    // =========================================================================
+    // SECTION 15: TASK-012 Group Messaging and History
+    // =========================================================================
+    console.log('[smoke] Starting Section 15: TASK-012 Group Messaging and History...');
+
+    // Clean up any lingering groups or users from previous runs
+    await pool.query("DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999912%') OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999912%')");
+    await pool.query("DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999912%') OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999912%')");
+    await pool.query("DELETE FROM groups WHERE name LIKE 'Msg Group%' OR name LIKE 'CrossInst Group%' OR name LIKE 'Race Group%' OR name LIKE 'History Group%'");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999912%'");
+
+    const pwHash12 = await hashPassword('SecurePass12!');
+
+    // Create test users for Section 15: Member A, Member B, Member C, NonMember, RateUser
+    const { rows: [user12A] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Alice Group', '+19999120001', $1)
+       RETURNING id, name, number;`,
+      [pwHash12]
+    );
+    const { rows: [user12B] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Bob Group', '+19999120002', $1)
+       RETURNING id, name, number;`,
+      [pwHash12]
+    );
+    const { rows: [user12C] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Charlie Group', '+19999120003', $1)
+       RETURNING id, name, number;`,
+      [pwHash12]
+    );
+    const { rows: [user12Non] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('NonMember Group', '+19999120004', $1)
+       RETURNING id, name, number;`,
+      [pwHash12]
+    );
+    const { rows: [user12Rate] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('RateLimit Group', '+19999120005', $1)
+       RETURNING id, name, number;`,
+      [pwHash12]
+    );
+
+    const token12A = signToken(user12A.id);
+    const token12B = signToken(user12B.id);
+    const token12C = signToken(user12C.id);
+    const token12Non = signToken(user12Non.id);
+    const token12Rate = signToken(user12Rate.id);
+
+    // Create primary group: "Msg Group Alpha" (Creator: Alice, Members: Bob, Charlie)
+    const createGroupRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${token12A}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Msg Group Alpha',
+        memberIds: [user12B.id, user12C.id],
+      }),
+    });
+    assert(createGroupRes.status === 201, 'Group Msg Group Alpha created successfully');
+    const groupAlphaId = createGroupRes.data.group.id;
+
+    // Connect Alice to WebSocket on Instance 1
+    const wsAlice = await connectWs({ token: token12A });
+
+    // -------------------------------------------------------------------------
+    // Check 1: Content validation boundary and leading/trailing whitespace preservation
+    // -------------------------------------------------------------------------
+    // 1A. Whitespace-only content rejection
+    const resWhitespace = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        groupId: groupAlphaId,
+        content: '   \n\t  ',
+      },
+    });
+    assert(resWhitespace.type === 'error', 'Whitespace-only content returns error frame');
+    assert(resWhitespace.payload?.code === 'VALIDATION_ERROR', 'Whitespace-only content rejected with VALIDATION_ERROR');
+
+    // 1B. Empty content rejection
+    const resEmpty = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        groupId: groupAlphaId,
+        content: '',
+      },
+    });
+    assert(resEmpty.type === 'error', 'Empty content returns error frame');
+    assert(resEmpty.payload?.code === 'VALIDATION_ERROR', 'Empty content rejected with VALIDATION_ERROR');
+
+    // 1C. Exact preservation of leading and trailing whitespace
+    const rawWhitespaceContent = '   leading and trailing spaces preserved   ';
+    const msgIdWhitespace = crypto.randomUUID();
+    const resPreserve = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdWhitespace,
+        groupId: groupAlphaId,
+        content: rawWhitespaceContent,
+      },
+    });
+    assert(resPreserve.type === 'ack', 'Message with leading and trailing whitespace accepted');
+    assert(resPreserve.payload?.messageId === msgIdWhitespace, 'ACK messageId matches whitespace test message');
+
+    // Verify row in database has exact raw untrimmed content
+    const { rows: [dbPreservedRow] } = await pool.query(
+      'SELECT content FROM group_messages WHERE id = $1',
+      [msgIdWhitespace]
+    );
+    assert(dbPreservedRow?.content === rawWhitespaceContent, 'Database preserves leading and trailing whitespace verbatim');
+
+    // Verify REST history returns exact raw untrimmed content
+    const historyPreserveRes = await fetchJson(`/api/v1/groups/${groupAlphaId}/messages`, {
+      headers: { Cookie: `token=${token12A}` },
+    });
+    assert(historyPreserveRes.status === 200, 'History request returns 200');
+    const preservedMsgDto = historyPreserveRes.data.messages.find((m) => m.id === msgIdWhitespace);
+    assert(preservedMsgDto?.content === rawWhitespaceContent, 'REST history preserves leading and trailing whitespace verbatim');
+
+    // 1D. Unicode 4,000 code-point boundary acceptance
+    const unicode4000Group = '🌟'.repeat(4000);
+    assert([...unicode4000Group].length === 4000, 'String has exactly 4000 Unicode code points');
+    assert(unicode4000Group.length === 8000, 'String has 8000 UTF-16 code units (surrogate pairs)');
+    const msgId4000Group = crypto.randomUUID();
+    const res4000 = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgId4000Group,
+        groupId: groupAlphaId,
+        content: unicode4000Group,
+      },
+    });
+    assert(res4000.type === 'ack', '4,000 Unicode code points message accepted');
+    assert(res4000.payload?.messageId === msgId4000Group, 'ACK messageId matches 4000 code point message');
+
+    // 1E. Unicode 4,001 code-point boundary rejection
+    const unicode4001Group = '🌟'.repeat(4001);
+    assert([...unicode4001Group].length === 4001, 'String has 4001 Unicode code points');
+    const res4001 = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        groupId: groupAlphaId,
+        content: unicode4001Group,
+      },
+    });
+    assert(res4001.type === 'error', '4,001 Unicode code points message rejected');
+    assert(res4001.payload?.code === 'VALIDATION_ERROR', '4,001 Unicode code points message rejected with VALIDATION_ERROR');
+
+    // -------------------------------------------------------------------------
+    // Check 2: Explicit Cross-Instance Pub/Sub Verification
+    // -------------------------------------------------------------------------
+    console.log('[smoke] Setting up Instance 2 on port 3100 for group cross-instance verification...');
+    server2 = http.createServer(app);
+    const subscriber2_12 = createRedisClient();
+    const connectionManager2_12 = new ConnectionManager();
+    const pubsub2_12 = createPubSub({
+      publisher: redis,
+      subscriber: subscriber2_12,
+      connectionManager: connectionManager2_12,
+    });
+    await pubsub2_12.start();
+    gateway2 = createWebSocketGateway({
+      server: server2,
+      pubsub: pubsub2_12,
+      connectionManager: connectionManager2_12,
+    });
+    await new Promise((resolve) => server2.listen(3100, resolve));
+
+    // Bob connects to Instance 2 (port 3100)
+    const wsCrossBob = await connectWs({ token: token12B, port: 3100 });
+    // Charlie connects to Instance 1 (port 3099)
+    const wsCharlie = await connectWs({ token: token12C });
+
+    // Assert registry isolation
+    assert(connectionManager.getUserConnectionCount(user12A.id) === 1, 'Alice connected to Instance 1');
+    assert(connectionManager.getUserConnectionCount(user12C.id) === 1, 'Charlie connected to Instance 1');
+    assert(connectionManager.getUserConnectionCount(user12B.id) === 0, 'Bob not connected to Instance 1');
+    assert(connectionManager2_12.getUserConnectionCount(user12B.id) === 1, 'Bob connected to Instance 2');
+    assert(connectionManager2_12.getUserConnectionCount(user12A.id) === 0, 'Alice not connected to Instance 2');
+
+    const msgIdCrossGroup = crypto.randomUUID();
+    const reqIdCrossGroup = crypto.randomUUID();
+    const crossContent = 'Hello cross-instance group world!';
+
+    let aliceReceivedEcho = false;
+    const aliceEchoHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'receive_group_message' && m.payload?.id === msgIdCrossGroup) {
+          aliceReceivedEcho = true;
+        }
+      } catch {}
+    };
+    wsAlice.on('message', aliceEchoHandler);
+
+    const bobNotifPromise = waitForWsMessage(
+      wsCrossBob,
+      (m) => m.type === 'receive_group_message' && m.payload?.id === msgIdCrossGroup
+    );
+    const charlieNotifPromise = waitForWsMessage(
+      wsCharlie,
+      (m) => m.type === 'receive_group_message' && m.payload?.id === msgIdCrossGroup
+    );
+
+    // Alice sends group message via Instance 1
+    const ackCrossGroup = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: reqIdCrossGroup,
+      payload: {
+        id: msgIdCrossGroup,
+        groupId: groupAlphaId,
+        content: crossContent,
+      },
+    });
+
+    assert(ackCrossGroup.type === 'ack', 'Sender Alice receives direct accepted ACK on Instance 1');
+    assert(ackCrossGroup.payload?.event === 'send_group_message', 'ACK event is send_group_message');
+    assert(ackCrossGroup.payload?.status === 'accepted', 'ACK status is accepted');
+    assert(ackCrossGroup.payload?.messageId === msgIdCrossGroup, 'ACK messageId matches');
+
+    // Bob receives receive_group_message on Instance 2 via Redis Pub/Sub!
+    const notifBob = await bobNotifPromise;
+    assert(notifBob.type === 'receive_group_message', 'Bob receives receive_group_message on Instance 2 via Redis Pub/Sub');
+    assert(notifBob.payload?.id === msgIdCrossGroup, 'Cross-instance notification id matches');
+    assert(notifBob.payload?.groupId === groupAlphaId, 'Cross-instance notification groupId matches');
+    assert(notifBob.payload?.groupName === 'Msg Group Alpha', 'Cross-instance notification groupName matches');
+    assert(notifBob.payload?.from === user12A.id, 'Cross-instance notification from matches sender Alice ID');
+    assert(notifBob.payload?.name === 'Alice Group', 'Cross-instance notification name matches authoritative sender display name');
+    assert(notifBob.payload?.content === crossContent, 'Cross-instance notification content matches');
+    assert(isValidIsoUtcTimestamp(notifBob.payload?.createdAt) === true, 'Cross-instance notification createdAt is valid ISO UTC timestamp');
+    assert(
+      /\.\d{1,6}Z$/.test(notifBob.payload?.createdAt),
+      'Cross-instance notification createdAt preserves microsecond fraction'
+    );
+
+    // Charlie also receives receive_group_message on Instance 1
+    const notifCharlie = await charlieNotifPromise;
+    assert(notifCharlie.type === 'receive_group_message', 'Charlie receives receive_group_message on Instance 1');
+    assert(notifCharlie.payload?.id === msgIdCrossGroup, 'Charlie notification id matches');
+
+    // Sender exclusion: Alice must NOT receive receive_group_message back
+    await new Promise((r) => setTimeout(r, 60));
+    wsAlice.removeListener('message', aliceEchoHandler);
+    assert(aliceReceivedEcho === false, 'Sender does not receive notification back as a recipient');
+
+    // Clean up Instance 2 and cross-instance sockets
+    wsCrossBob.close();
+    await new Promise((r) => setTimeout(r, 50));
+    await gateway2.closeGateway();
+    await new Promise((resolve) => server2.close(resolve));
+    await pubsub2_12.close();
+    server2 = null;
+    gateway2 = null;
+    console.log('[smoke] Cleaned up Instance 2 and cross-instance connections');
+
+    // Reconnect Bob to main server (Instance 1)
+    const wsBob = await connectWs({ token: token12B });
+
+    // -------------------------------------------------------------------------
+    // Check 3: Sender ACK isolation on Redis channel
+    // -------------------------------------------------------------------------
+    const rawMonitorSubscriber12 = createRedisClient();
+    await rawMonitorSubscriber12.connect();
+    const monitoredGroupPubSubEvents = [];
+    rawMonitorSubscriber12.on('message', (ch, msg) => {
+      if (ch === 'relay:pubsub:messages') {
+        try {
+          monitoredGroupPubSubEvents.push(JSON.parse(msg));
+        } catch {
+          monitoredGroupPubSubEvents.push({ raw: msg });
+        }
+      }
+    });
+    await rawMonitorSubscriber12.subscribe('relay:pubsub:messages');
+
+    const msgIdIso12 = crypto.randomUUID();
+    const reqIdIso12 = crypto.randomUUID();
+
+    const ackIso12 = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: reqIdIso12,
+      payload: {
+        id: msgIdIso12,
+        groupId: groupAlphaId,
+        content: 'Testing Pub/Sub event isolation',
+      },
+    });
+    assert(ackIso12.type === 'ack', 'Sender received direct ACK');
+
+    await new Promise((r) => setTimeout(r, 50));
+    const publishedForIso12 = monitoredGroupPubSubEvents.filter(
+      (e) => e.payload?.message?.id === msgIdIso12
+    );
+    assert(publishedForIso12.length === 1, 'Exactly one group_message.created event published to Redis Pub/Sub');
+    assert(publishedForIso12[0].event === 'group_message.created', 'Published event type is group_message.created');
+    assert(publishedForIso12[0].version === 1, 'Published event version is 1');
+    assert(typeof publishedForIso12[0].occurredAt === 'string', 'occurredAt is valid timestamp');
+    const ackEventsPublished12 = monitoredGroupPubSubEvents.filter(
+      (e) => e.type === 'ack' || e.event === 'ack' || e.requestId === reqIdIso12
+    );
+    assert(ackEventsPublished12.length === 0, 'No sender ACK frame or ACK event is ever published over Redis Pub/Sub');
+
+    // -------------------------------------------------------------------------
+    // Check 4: Idempotent duplicate retry suppresses republishing; conflicting reuse fails
+    // -------------------------------------------------------------------------
+    const preRetryCount12 = monitoredGroupPubSubEvents.length;
+    let bobReceivedNotifOnRetry = false;
+    const retryNotifHandler12 = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'receive_group_message' && m.payload?.id === msgIdIso12) {
+          bobReceivedNotifOnRetry = true;
+        }
+      } catch {}
+    };
+    wsBob.on('message', retryNotifHandler12);
+
+    // Identical retry with same ID, group, and content
+    const ackRetry12 = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdIso12,
+        groupId: groupAlphaId,
+        content: 'Testing Pub/Sub event isolation',
+      },
+    });
+    assert(ackRetry12.type === 'ack', 'Idempotent retry returns accepted ACK');
+    assert(ackRetry12.payload?.messageId === msgIdIso12, 'Idempotent retry messageId matches');
+
+    await new Promise((r) => setTimeout(r, 60));
+    wsBob.removeListener('message', retryNotifHandler12);
+    assert(bobReceivedNotifOnRetry === false, 'Idempotent retry does not emit duplicate notification to group members');
+    assert(monitoredGroupPubSubEvents.length === preRetryCount12, 'Idempotent retry does not republish to Redis Pub/Sub');
+
+    // Conflicting reuse: same message ID but different content
+    const resConflict12 = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdIso12,
+        groupId: groupAlphaId,
+        content: 'Different conflicting content',
+      },
+    });
+    assert(resConflict12.type === 'error', 'Conflicting message ID reuse returns error frame');
+    assert(resConflict12.payload?.code === 'IDEMPOTENCY_CONFLICT', 'Conflicting reuse returns IDEMPOTENCY_CONFLICT');
+
+    // Clean up raw monitor
+    await rawMonitorSubscriber12.unsubscribe('relay:pubsub:messages').catch(() => {});
+    await rawMonitorSubscriber12.quit().catch(() => {});
+
+    // -------------------------------------------------------------------------
+    // Check 5: Non-member authorization rejection
+    // -------------------------------------------------------------------------
+    const wsNonMember = await connectWs({ token: token12Non });
+    const resNonMemberSend = await sendWsRpc(wsNonMember, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        groupId: groupAlphaId,
+        content: 'Intruder message',
+      },
+    });
+    assert(resNonMemberSend.type === 'error', 'Non-member group send returns error frame');
+    assert(resNonMemberSend.payload?.code === 'FORBIDDEN', 'Non-member group send returns FORBIDDEN (403)');
+    wsNonMember.close();
+
+    // -------------------------------------------------------------------------
+    // Check 6: Former member duplicate retry rejection
+    // -------------------------------------------------------------------------
+    // Charlie sends a message while still a member
+    const msgIdCharlie = crypto.randomUUID();
+    const ackCharlie = await sendWsRpc(wsCharlie, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdCharlie,
+        groupId: groupAlphaId,
+        content: 'Message from Charlie before removal',
+      },
+    });
+    assert(ackCharlie.type === 'ack', 'Charlie message successfully sent and acknowledged');
+
+    // Admin Alice removes Charlie from group
+    const removeCharlieRes = await fetchJson(`/api/v1/groups/${groupAlphaId}/members/${user12C.id}`, {
+      method: 'DELETE',
+      headers: {
+        Cookie: `token=${token12A}`,
+        Origin: 'http://localhost:5173',
+      },
+    });
+    assert(removeCharlieRes.status === 204, 'Admin removed Charlie from group');
+
+    // Removed Charlie attempts duplicate retry with previously sent msgIdCharlie
+    const resCharlieRetry = await sendWsRpc(wsCharlie, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdCharlie,
+        groupId: groupAlphaId,
+        content: 'Message from Charlie before removal',
+      },
+    });
+    assert(resCharlieRetry.type === 'error', 'Removed member duplicate retry returns error frame');
+    assert(resCharlieRetry.payload?.code === 'FORBIDDEN', 'Removed member duplicate retry returns FORBIDDEN (403)');
+
+    // -------------------------------------------------------------------------
+    // Check 7: Shared WebSocket message rate limit (direct + group messages)
+    // -------------------------------------------------------------------------
+    // Add user12Rate to groupAlpha
+    const addRateUserRes = await fetchJson(`/api/v1/groups/${groupAlphaId}/members`, {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${token12A}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: user12Rate.id }),
+    });
+    assert(addRateUserRes.status === 201, 'user12Rate added to group');
+
+    const wsRate = await connectWs({ token: token12Rate });
+    const userSendRateKey12 = `relay:ratelimit:message_send:user:${user12Rate.id}`;
+    await redis.del(userSendRateKey12);
+
+    // Send 15 direct messages + 15 group messages = 30 total messages
+    for (let i = 0; i < 15; i++) {
+      const ackD = await sendWsRpc(wsRate, {
+        type: 'send_message',
+        requestId: crypto.randomUUID(),
+        payload: {
+          id: crypto.randomUUID(),
+          to: user12A.id,
+          content: `Rate test direct message ${i}`,
+        },
+      });
+      assert(ackD.type === 'ack', `Direct message ${i} permitted under shared rate limit`);
+
+      const ackG = await sendWsRpc(wsRate, {
+        type: 'send_group_message',
+        requestId: crypto.randomUUID(),
+        payload: {
+          id: crypto.randomUUID(),
+          groupId: groupAlphaId,
+          content: `Rate test group message ${i}`,
+        },
+      });
+      assert(ackG.type === 'ack', `Group message ${i} permitted under shared rate limit`);
+    }
+
+    // 31st request: attempting group message must be RATE_LIMITED
+    const resRateLimitedG = await sendWsRpc(wsRate, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        groupId: groupAlphaId,
+        content: 'Rate limit exceeding group message',
+      },
+    });
+    assert(resRateLimitedG.type === 'error', '31st message returns error frame');
+    assert(resRateLimitedG.payload?.code === 'RATE_LIMITED', '31st message rejected with RATE_LIMITED');
+
+    // 32nd request: attempting direct message must also be RATE_LIMITED
+    const resRateLimitedD = await sendWsRpc(wsRate, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: user12A.id,
+        content: 'Rate limit exceeding direct message',
+      },
+    });
+    assert(resRateLimitedD.type === 'error', 'Attempting direct message also returns RATE_LIMITED');
+    assert(resRateLimitedD.payload?.code === 'RATE_LIMITED', 'Shared counter blocks both direct and group sends');
+    wsRate.close();
+
+    // -------------------------------------------------------------------------
+    // Check 8: Concurrency & Parent Row Locking
+    // -------------------------------------------------------------------------
+    // 8A. Concurrent group message send and member removal
+    const createRaceGroupRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${token12A}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Race Group Removal',
+        memberIds: [user12B.id],
+      }),
+    });
+    const raceGroupId = createRaceGroupRes.data.group.id;
+
+    const raceMsgId = crypto.randomUUID();
+    const [raceSendRes, raceRemoveRes] = await Promise.all([
+      sendWsRpc(wsBob, {
+        type: 'send_group_message',
+        requestId: crypto.randomUUID(),
+        payload: {
+          id: raceMsgId,
+          groupId: raceGroupId,
+          content: 'Concurrent send during member removal',
+        },
+      }),
+      fetchJson(`/api/v1/groups/${raceGroupId}/members/${user12B.id}`, {
+        method: 'DELETE',
+        headers: {
+          Cookie: `token=${token12A}`,
+          Origin: 'http://localhost:5173',
+        },
+      }),
+    ]);
+
+    // Parent row locking ensures strict serialization
+    assert(raceRemoveRes.status === 204, 'Member removal completed with 204');
+    if (raceSendRes.type === 'ack') {
+      assert(raceSendRes.payload?.messageId === raceMsgId, 'Send committed before member removal');
+      const { rows: [msgRow] } = await pool.query('SELECT id FROM group_messages WHERE id = $1', [raceMsgId]);
+      assert(msgRow?.id === raceMsgId, 'Message committed durably in PostgreSQL');
+    } else {
+      assert(raceSendRes.type === 'error', 'Send rejected after member removal');
+      assert(raceSendRes.payload?.code === 'FORBIDDEN', 'Send rejected with FORBIDDEN');
+    }
+
+    // 8B. Concurrent group message send and group deletion
+    const createRaceDelGroupRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${token12A}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Race Group Deletion',
+        memberIds: [user12B.id],
+      }),
+    });
+    const raceDelGroupId = createRaceDelGroupRes.data.group.id;
+
+    // Add Bob to raceDelGroup to ensure membership
+    const raceDelMsgId = crypto.randomUUID();
+    const [raceSendDelRes, raceDelGroupRes] = await Promise.all([
+      sendWsRpc(wsBob, {
+        type: 'send_group_message',
+        requestId: crypto.randomUUID(),
+        payload: {
+          id: raceDelMsgId,
+          groupId: raceDelGroupId,
+          content: 'Concurrent send during group deletion',
+        },
+      }),
+      fetchJson(`/api/v1/groups/${raceDelGroupId}`, {
+        method: 'DELETE',
+        headers: {
+          Cookie: `token=${token12A}`,
+          Origin: 'http://localhost:5173',
+        },
+      }),
+    ]);
+
+    assert(raceDelGroupRes.status === 204, 'Group deletion completed with 204');
+    if (raceSendDelRes.type === 'ack') {
+      // If send committed first, the group deletion cascaded and deleted the message
+      const { rows: [delRow] } = await pool.query('SELECT id FROM group_messages WHERE id = $1', [raceDelMsgId]);
+      assert(!delRow, 'Message cascade-deleted with parent group');
+    } else {
+      assert(raceSendDelRes.type === 'error', 'Send rejected during/after group deletion');
+      assert(
+        raceSendDelRes.payload?.code === 'NOT_FOUND' || raceSendDelRes.payload?.code === 'FORBIDDEN',
+        'Send returned NOT_FOUND or FORBIDDEN'
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 9: Decoupled post-commit Redis publication failure handling in WebSocket gateway
+    // -------------------------------------------------------------------------
+    console.log('[smoke] Setting up gateway with failing Pub/Sub on port 3100 to test real publication failure handling...');
+
+    // Record primary upgrade handler before secondary gateway instantiation
+    const primaryUpgradeHandlerBefore = server.listeners('upgrade')[0];
+    assert(server.listenerCount('upgrade') === 1, 'Primary server starts with exactly 1 upgrade listener');
+
+    server2 = http.createServer(app);
+    let failingPubSubInvoked = false;
+    const failingPubSub = {
+      publishGroupMessageCreated: async () => {
+        failingPubSubInvoked = true;
+        throw new Error('Simulated Redis network disconnection during group message publication');
+      },
+      publishMessageCreated: async () => {
+        throw new Error('Failing Pub/Sub should not be called by primary gateway direct messages');
+      },
+    };
+    const connectionManagerFail = new ConnectionManager();
+    gateway2 = createWebSocketGateway({
+      server: server2,
+      pubsub: failingPubSub,
+      connectionManager: connectionManagerFail,
+    });
+    await new Promise((resolve) => server2.listen(3100, resolve));
+
+    // Regression checks: Secondary gateway creation does not affect primary upgrade listener
+    assert(server.listenerCount('upgrade') === 1, 'Primary server maintains exactly 1 upgrade listener while secondary is active');
+    assert(server2.listenerCount('upgrade') === 1, 'Secondary server has its own registered upgrade listener');
+    assert(server2.listeners('upgrade')[0] !== primaryUpgradeHandlerBefore, 'Secondary server upgrade listener is isolated from primary');
+
+    // Regression check: Direct messages on primary gateway continue using its own Pub/Sub dependency while secondary is active
+    const directMsgId = crypto.randomUUID();
+    const directReqId = crypto.randomUUID();
+    const directNotifPromise = waitForWsMessage(
+      wsBob,
+      (m) => m.type === 'receive_message' && m.payload?.id === directMsgId
+    );
+    const directAck = await sendWsRpc(wsAlice, {
+      type: 'send_message',
+      requestId: directReqId,
+      payload: {
+        id: directMsgId,
+        to: user12B.id,
+        content: 'Direct message verifying primary Pub/Sub while secondary gateway is active',
+      },
+    });
+    assert(directAck.type === 'ack', 'Direct message on primary gateway receives ACK while secondary gateway is active');
+    const directNotif = await directNotifPromise;
+    assert(directNotif.payload?.id === directMsgId, 'Direct message on primary gateway delivered to recipient via primary Pub/Sub');
+
+    // Connect Alice to the gateway on port 3100
+    const wsFailAlice = await connectWs({ token: token12A, port: 3100 });
+
+    const msgIdDecoupled = crypto.randomUUID();
+    const reqIdDecoupled = crypto.randomUUID();
+
+    // Alice sends a group message through the real WebSocket gateway on port 3100
+    const ackDecoupled = await sendWsRpc(wsFailAlice, {
+      type: 'send_group_message',
+      requestId: reqIdDecoupled,
+      payload: {
+        id: msgIdDecoupled,
+        groupId: groupAlphaId,
+        content: 'Real gateway Redis failure test message',
+      },
+    });
+
+    // 1. Verify failing Pub/Sub was invoked by the gateway (group messages continue using injected dependency)
+    assert(failingPubSubInvoked === true, 'Group message on secondary gateway uses injected failing Pub/Sub dependency');
+
+    // 2. Verify sender received direct accepted ACK despite Pub/Sub failure
+    assert(ackDecoupled.type === 'ack', 'Sender received direct accepted ACK despite Redis failure');
+    assert(ackDecoupled.payload?.status === 'accepted', 'ACK status is accepted');
+    assert(ackDecoupled.payload?.messageId === msgIdDecoupled, 'ACK messageId matches');
+
+    // 3. Verify message was durably committed to PostgreSQL (no rollback)
+    const { rows: [decoupledDbRow] } = await pool.query('SELECT id, content FROM group_messages WHERE id = $1', [msgIdDecoupled]);
+    assert(decoupledDbRow?.id === msgIdDecoupled, 'Message remains durably committed in PostgreSQL despite Redis publication error');
+    assert(decoupledDbRow?.content === 'Real gateway Redis failure test message', 'Persisted message content matches');
+
+    // 4. Verify WebSocket connection and server remain operational by sending another valid message over the SAME socket
+    const msgIdSubsequent = crypto.randomUUID();
+    const ackSubsequent = await sendWsRpc(wsFailAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdSubsequent,
+        groupId: groupAlphaId,
+        content: 'Subsequent message verifying gateway remains operational',
+      },
+    });
+    assert(ackSubsequent.type === 'ack', 'Subsequent message on same socket succeeded (gateway operational)');
+    assert(ackSubsequent.payload?.messageId === msgIdSubsequent, 'Subsequent message accepted');
+
+    const { rows: [subsequentDbRow] } = await pool.query('SELECT id FROM group_messages WHERE id = $1', [msgIdSubsequent]);
+    assert(subsequentDbRow?.id === msgIdSubsequent, 'Subsequent message committed durably in PostgreSQL');
+
+    // 5. Verify no duplicate insertion occurred
+    const { rows: countRows } = await pool.query(
+      'SELECT count(*)::int AS count FROM group_messages WHERE id IN ($1, $2)',
+      [msgIdDecoupled, msgIdSubsequent]
+    );
+    assert(countRows[0].count === 2, 'Exactly 2 distinct rows committed; no duplicates or rollbacks');
+
+    // Clean up failing gateway instance
+    wsFailAlice.close();
+    await new Promise((r) => setTimeout(r, 50));
+    await gateway2.closeGateway();
+    await new Promise((resolve) => server2.close(resolve));
+    server2 = null;
+    gateway2 = null;
+    assert(
+      server.listenerCount('upgrade') === 1,
+      'Primary server has exactly one upgrade listener after Check 9 cleanup'
+    );
+
+    // Regression check: Closing secondary gateway does not affect primary gateway operation
+    const postCloseGroupMsgId = crypto.randomUUID();
+    const postCloseNotifPromise = waitForWsMessage(
+      wsBob,
+      (m) => m.type === 'receive_group_message' && m.payload?.id === postCloseGroupMsgId
+    );
+    const postCloseAck = await sendWsRpc(wsAlice, {
+      type: 'send_group_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: postCloseGroupMsgId,
+        groupId: groupAlphaId,
+        content: 'Verifying primary gateway group messaging operates normally after secondary gateway close',
+      },
+    });
+    assert(postCloseAck.type === 'ack', 'Primary gateway group message receives ACK after secondary gateway close');
+    const postCloseNotif = await postCloseNotifPromise;
+    assert(postCloseNotif.payload?.id === postCloseGroupMsgId, 'Group message delivered to recipient on primary gateway after secondary close');
+
+    console.log('[smoke] Cleaned up failing Pub/Sub gateway instance');
+
+    // -------------------------------------------------------------------------
+    // Check 10: REST History Retrieval, Concealed 404, and Keyset Pagination
+    // -------------------------------------------------------------------------
+    // 10A. Non-member receives concealed 404 NOT_FOUND
+    const nonMemberHistoryRes = await fetchJson(`/api/v1/groups/${groupAlphaId}/messages`, {
+      headers: { Cookie: `token=${token12Non}` },
+    });
+    assert(nonMemberHistoryRes.status === 404, 'Non-member receives 404 for group history');
+    assert(nonMemberHistoryRes.data?.error?.code === 'NOT_FOUND', 'Non-member receives concealed NOT_FOUND');
+
+    // 10B. Create dedicated History Group with 5 messages
+    const createHistoryGroupRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${token12A}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'History Group Keyset',
+        memberIds: [user12B.id],
+      }),
+    });
+    const historyGroupId = createHistoryGroupRes.data.group.id;
+
+    // Durably insert 5 messages with sequential timestamps directly into DB
+    const historyMsgIds = [];
+    for (let i = 1; i <= 5; i++) {
+      const hId = crypto.randomUUID();
+      historyMsgIds.push(hId);
+      await pool.query(
+        `INSERT INTO group_messages (id, group_id, sender_id, content, created_at)
+         VALUES ($1, $2, $3, $4, now() + ($5 || ' milliseconds')::interval);`,
+        [hId, historyGroupId, user12A.id, `History item ${i}`, i * 10]
+      );
+    }
+
+    // 10C. Page 1: Query with limit=2 (newest 2 messages, returned in ascending chronological order)
+    const groupPage1Res = await fetchJson(`/api/v1/groups/${historyGroupId}/messages?limit=2`, {
+      headers: { Cookie: `token=${token12A}` },
+    });
+    assert(groupPage1Res.status === 200, 'History Page 1 returns 200');
+    assert(groupPage1Res.data.messages.length === 2, 'Page 1 returns exactly 2 messages');
+    assert(groupPage1Res.data.page?.limit === 2, 'Page 1 response includes page.limit = 2');
+    assert(groupPage1Res.data.page?.hasMore === true, 'Page 1 hasMore is true');
+    assert(typeof groupPage1Res.data.page?.nextBefore === 'string', 'Page 1 nextBefore cursor is present');
+
+    // Verify chronological ascending order within page
+    const p1Msgs = groupPage1Res.data.messages;
+    assert(p1Msgs[0].content === 'History item 4', 'Page 1 first message is History item 4');
+    assert(p1Msgs[1].content === 'History item 5', 'Page 1 second message is History item 5');
+    assert(isValidIsoUtcTimestamp(p1Msgs[0].createdAt), 'Message createdAt has valid ISO UTC format');
+    assert(/\.\d{1,6}Z$/.test(p1Msgs[0].createdAt), 'Message createdAt preserves microsecond fraction');
+
+    // 10D. Page 2: Query using nextBefore from Page 1
+    const groupPage2Res = await fetchJson(
+      `/api/v1/groups/${historyGroupId}/messages?limit=2&before=${groupPage1Res.data.page.nextBefore}`,
+      { headers: { Cookie: `token=${token12A}` } }
+    );
+    assert(groupPage2Res.status === 200, 'History Page 2 returns 200');
+    assert(groupPage2Res.data.messages.length === 2, 'Page 2 returns exactly 2 messages');
+    assert(groupPage2Res.data.page?.limit === 2, 'Page 2 page.limit is 2');
+    assert(groupPage2Res.data.page?.hasMore === true, 'Page 2 hasMore is true');
+    assert(typeof groupPage2Res.data.page?.nextBefore === 'string', 'Page 2 nextBefore cursor is present');
+
+    const p2Msgs = groupPage2Res.data.messages;
+    assert(p2Msgs[0].content === 'History item 2', 'Page 2 first message is History item 2');
+    assert(p2Msgs[1].content === 'History item 3', 'Page 2 second message is History item 3');
+
+    // 10E. Page 3: Query using nextBefore from Page 2 (oldest page)
+    const groupPage3Res = await fetchJson(
+      `/api/v1/groups/${historyGroupId}/messages?limit=2&before=${groupPage2Res.data.page.nextBefore}`,
+      { headers: { Cookie: `token=${token12A}` } }
+    );
+    assert(groupPage3Res.status === 200, 'History Page 3 returns 200');
+    assert(groupPage3Res.data.messages.length === 1, 'Page 3 returns exactly 1 remaining message');
+    assert(groupPage3Res.data.messages[0].content === 'History item 1', 'Page 3 message is History item 1');
+    assert(groupPage3Res.data.page?.limit === 2, 'Page 3 page.limit is 2');
+    assert(groupPage3Res.data.page?.hasMore === false, 'Page 3 hasMore is false (reached beginning of history)');
+    assert(groupPage3Res.data.page?.nextBefore === null, 'Page 3 nextBefore is null on oldest page');
+
+    // 10F. Invalid cursor returns 400 VALIDATION_ERROR
+    const invalidCursorRes = await fetchJson(
+      `/api/v1/groups/${historyGroupId}/messages?limit=2&before=invalid-cursor-string`,
+      { headers: { Cookie: `token=${token12A}` } }
+    );
+    assert(invalidCursorRes.status === 400, 'Invalid before cursor returns 400');
+    assert(invalidCursorRes.data?.error?.code === 'VALIDATION_ERROR', 'Invalid cursor returns VALIDATION_ERROR');
+
+    // Clean up Section 15 sockets, test groups, users, and rate keys
+    wsAlice.close();
+    wsBob.close();
+    wsCharlie.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Verify closeWebSocketGateway() properly closes the primary gateway and removes upgrade listener
+    await closeWebSocketGateway(200);
+    assert(server.listenerCount('upgrade') === 0, 'closeWebSocketGateway() removed primary upgrade listener');
+
+    await pool.query("DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999912%') OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999912%')");
+    await pool.query("DELETE FROM groups WHERE name LIKE 'Msg Group%' OR name LIKE 'CrossInst Group%' OR name LIKE 'Race Group%' OR name LIKE 'History Group%'");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999912%'");
+    const section15RateKeys = await redis.keys('relay:ratelimit:*');
+    if (section15RateKeys.length > 0) await redis.del(...section15RateKeys);
+    console.log('[smoke] Cleaned up Section 15 test users, groups, and rate keys');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;

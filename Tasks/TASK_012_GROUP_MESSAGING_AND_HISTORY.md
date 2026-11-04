@@ -1,6 +1,6 @@
 # TASK-012: Group Messaging and History
 
-**Status:** Not started  
+**Status:** Ready for review  
 **Task type:** Phase 1 implementation  
 **Learning record:** `docs/learning/TASK_012.md`
 
@@ -41,7 +41,7 @@ TASK-012 does not depend on TASK-007. Group history uses the same cursor-precisi
 7. Resolve the current recipient membership set from PostgreSQL for fan-out. Do not send the notification back to the sender as a recipient. Route recipient notifications through `relay:pubsub:messages`; each subscriber delivers only to its locally connected sockets.
 8. Publish only after the database transaction commits. Redis Pub/Sub is transient and does not provide replay, ordering, or exactly-once delivery. If publish fails after commit, keep the durable message, log/measure the failure, and rely on HTTP history for recovery.
 9. Send the successful ACK directly from the originating WebSocket gateway to the sender's local socket. Never route the sender ACK through Redis.
-10. Apply the approved message-send rate limit: 30 requests per user per 60 seconds. Enforce the shared limit with Redis; fail closed with `503 DEPENDENCY_UNAVAILABLE` when Redis is unavailable. Return structured `RATE_LIMITED` errors when exceeded.
+10. Apply the approved message-send rate limit: 30 requests per user per 60 seconds. Enforce the shared limit with Redis using the canonical key `relay:ratelimit:message_send:user:${userId}` shared across direct and group messaging; fail closed with `503 DEPENDENCY_UNAVAILABLE` when Redis is unavailable. Return structured `RATE_LIMITED` errors when exceeded.
 11. Group messages do not have delivery/read receipts in V1.
 
 ### B. Group history endpoint
@@ -82,19 +82,19 @@ The recipient notification uses the server-to-client `receive_group_message` eve
 
 ## Acceptance criteria
 
-- [ ] Authorized group messages are persisted and acknowledged.
-- [ ] Sender identity comes from authenticated socket state.
-- [ ] Non-members cannot send group messages.
-- [ ] Identical retries are idempotent and do not republish.
-- [ ] Conflicting ID reuse returns `IDEMPOTENCY_CONFLICT`.
-- [ ] PostgreSQL commit occurs before Redis publication.
-- [ ] Recipient notifications route through Redis Pub/Sub; sender ACK remains local to originating gateway.
-- [ ] Message-send rate limit uses the approved 30/user/60-second policy.
-- [ ] Group history requires membership and follows the specified cursor pagination.
-- [ ] Pagination preserves microsecond precision and chronological response order.
-- [ ] Group messages do not implement delivery/read receipts.
-- [ ] Swagger/OpenAPI documents the HTTP and WebSocket contracts.
-- [ ] Smoke checks cover send, authorization, history, and pagination.
+- [x] Authorized group messages are persisted and acknowledged.
+- [x] Sender identity comes from authenticated socket state.
+- [x] Non-members cannot send group messages.
+- [x] Identical retries are idempotent and do not republish.
+- [x] Conflicting ID reuse returns `IDEMPOTENCY_CONFLICT`.
+- [x] PostgreSQL commit occurs before Redis publication.
+- [x] Recipient notifications route through Redis Pub/Sub; sender ACK remains local to originating gateway.
+- [x] Message-send rate limit uses the approved 30/user/60-second policy.
+- [x] Group history requires membership and follows the specified cursor pagination.
+- [x] Pagination preserves microsecond precision and chronological response order.
+- [x] Group messages do not implement delivery/read receipts.
+- [x] Swagger/OpenAPI documents the HTTP and WebSocket contracts.
+- [x] Smoke checks cover send, authorization, history, and pagination.
 
 ## Plan-first gate
 

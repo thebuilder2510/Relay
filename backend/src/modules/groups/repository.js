@@ -273,4 +273,134 @@ export const groupsRepository = {
     const { rowCount } = await client.query(query, [groupId]);
     return rowCount;
   },
+
+  /**
+   * Get user display name by ID.
+   *
+   * @param {import('pg').PoolClient|import('pg').Pool} executor
+   * @param {string} userId - User UUID
+   * @returns {Promise<string|null>} User display name if found, null otherwise
+   */
+  async getUserName(executor, userId) {
+    const query = `
+      SELECT name
+      FROM users
+      WHERE id = $1;
+    `;
+    const { rows } = await executor.query(query, [userId]);
+    return rows[0]?.name || null;
+  },
+
+  /**
+   * Insert a group message with ON CONFLICT (id) DO NOTHING.
+   * Preserves PostgreSQL microsecond UTC timestamp precision via SQL to_char.
+   *
+   * @param {import('pg').PoolClient} client - Active transaction client
+   * @param {Object} params
+   * @param {string} params.id - Message UUID
+   * @param {string} params.groupId - Group UUID
+   * @param {string} params.senderId - Sender UUID
+   * @param {string} params.content - Message content
+   * @returns {Promise<Object|null>} Inserted row with formatted createdAt if inserted, null if conflict
+   */
+  async insertGroupMessage(client, { id, groupId, senderId, content }) {
+    const query = `
+      INSERT INTO group_messages (id, group_id, sender_id, content)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (id) DO NOTHING
+      RETURNING
+        id,
+        group_id AS "groupId",
+        sender_id AS "senderId",
+        content,
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt";
+    `;
+    const { rows } = await client.query(query, [id, groupId, senderId, content]);
+    return rows[0] || null;
+  },
+
+  /**
+   * Retrieve a group message by ID.
+   * Preserves PostgreSQL microsecond UTC timestamp precision via SQL to_char.
+   *
+   * @param {import('pg').PoolClient|import('pg').Pool} executor
+   * @param {string} id - Message UUID
+   * @returns {Promise<Object|null>} Message row if found, null otherwise
+   */
+  async getGroupMessageById(executor, id) {
+    const query = `
+      SELECT
+        id,
+        group_id AS "groupId",
+        sender_id AS "senderId",
+        content,
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
+      FROM group_messages
+      WHERE id = $1;
+    `;
+    const { rows } = await executor.query(query, [id]);
+    return rows[0] || null;
+  },
+
+  /**
+   * Get all member user IDs of a group excluding the sender.
+   * Used for commit-time recipient snapshotting.
+   *
+   * @param {import('pg').PoolClient|import('pg').Pool} executor
+   * @param {string} groupId - Group UUID
+   * @param {string} senderId - Sender user UUID to exclude
+   * @returns {Promise<Array<string>>} Array of recipient user UUIDs
+   */
+  async getGroupRecipients(executor, groupId, senderId) {
+    const query = `
+      SELECT user_id AS "userId"
+      FROM group_members
+      WHERE group_id = $1 AND user_id != $2;
+    `;
+    const { rows } = await executor.query(query, [groupId, senderId]);
+    return rows.map((r) => r.userId);
+  },
+
+  /**
+   * List group messages using backward keyset pagination.
+   * Fetches rows in reverse chronological order (newest first).
+   *
+   * @param {Object} params
+   * @param {string} params.groupId - Group UUID
+   * @param {number} params.limit - Requested page limit (fetches limit + 1)
+   * @param {{ createdAt: string, id: string }} [params.before] - Decoded before cursor
+   * @returns {Promise<Array<Object>>} Rows in reverse chronological order
+   */
+  async listGroupMessages({ groupId, limit, before }) {
+    const conditions = ['group_id = $1'];
+    const values = [groupId];
+    let paramIndex = 2;
+
+    if (before) {
+      conditions.push(
+        `(created_at, id) < ($${paramIndex}::timestamptz, $${paramIndex + 1}::uuid)`
+      );
+      values.push(before.createdAt, before.id);
+      paramIndex += 2;
+    }
+
+    const fetchLimit = limit + 1;
+    values.push(fetchLimit);
+
+    const query = `
+      SELECT
+        id,
+        group_id AS "groupId",
+        sender_id AS "senderId",
+        content,
+        to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
+      FROM group_messages
+      WHERE ${conditions.join(' AND ')}
+      ORDER BY created_at DESC, id DESC
+      LIMIT $${paramIndex};
+    `;
+
+    const { rows } = await pool.query(query, values);
+    return rows;
+  },
 };
