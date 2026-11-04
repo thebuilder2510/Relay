@@ -22,7 +22,7 @@ Implement the authenticated current-user endpoint and the user-directory read en
 2. Implement `GET /api/v1/users?limit=50&cursor=<opaque-cursor>&search=<optional-query>`:
    - Require authentication.
    - Exclude the authenticated user.
-   - Return only approved public fields: `id`, `name`, and `number`.
+   - Return only approved public fields: `id` and `name`.
    - Never return password hashes or internal database fields.
    - Apply search filters before the cursor predicate.
    - Use keyset pagination ordered by `(created_at, id)`, default limit `50`, minimum `1`, maximum `100`.
@@ -42,7 +42,7 @@ Implement the authenticated current-user endpoint and the user-directory read en
 - [ ] Missing/invalid authentication is rejected with the canonical `401 UNAUTHENTICATED` response.
 - [ ] Deleted/missing authenticated user returns `404 NOT_FOUND`.
 - [ ] `GET /api/v1/users` requires authentication and excludes the caller.
-- [ ] Directory output contains only `id`, `name`, and `number`.
+- [ ] Directory output contains only `id` and `name`.
 - [ ] Default/minimum/maximum limits are 50/1/100.
 - [ ] Search is applied before cursor pagination.
 - [ ] Cursor ordering is stable on `(created_at, id)` and preserves PostgreSQL microseconds.

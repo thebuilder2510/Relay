@@ -55,4 +55,15 @@ export const authController = {
     res.clearCookie(AUTH_COOKIE_NAME, COOKIE_BASE_OPTIONS);
     return res.status(204).end();
   },
+
+  /**
+   * Handle GET /api/v1/auth/me
+   * Returns current authenticated user details: { id, name, number }.
+   */
+  async me(req, res) {
+    const user = await authService.me(req.user.id);
+    return res.status(200).json({
+      user: formatUserDto(user),
+    });
+  },
 };

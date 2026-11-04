@@ -12,6 +12,7 @@ const { hashPassword, verifyPassword } = await import('../src/core/utils/passwor
 const { signToken, verifyToken, extractTokenFromCookie } = await import('../src/core/utils/jwt.js');
 const { DUMMY_ARGON2_HASH, DUMMY_ARGON2_PASSWORD } = await import('../src/modules/auth/service.js');
 const { hashRateLimitIdentifier } = await import('../src/modules/auth/routes.js');
+const { decodeCursor } = await import('../src/core/utils/pagination.js');
 const { env } = await import('../src/config/env.js');
 
 const BASE_URL = `http://127.0.0.1:${process.env.PORT}`;
@@ -413,6 +414,140 @@ async function runSmokeTests() {
     // Cleanup created test user
     await pool.query('DELETE FROM users WHERE number = $1', [testPhone]);
     console.log(`[smoke] Cleaned up test user ${testPhone}`);
+
+    // ---------------------------------------------------------
+    // 9. User Read Endpoints (TASK-006)
+    // ---------------------------------------------------------
+
+    // A. GET /api/v1/auth/me
+    // 1. Unauthenticated
+    const unauthMe = await fetchJson('/api/v1/auth/me');
+    assert(unauthMe.status === 401, 'GET /api/v1/auth/me without cookie returns HTTP 401');
+    assert(unauthMe.data.error.code === 'UNAUTHENTICATED', 'Missing auth error code is UNAUTHENTICATED');
+
+    // 2. Authenticated with existing user
+    const meUserPhone = '+14155551001';
+    const meInsert = await pool.query(
+      "INSERT INTO users (name, number, password_hash) VALUES ('Me User', $1, 'hash') RETURNING id",
+      [meUserPhone]
+    );
+    assert(meInsert.rows.length === 1, 'Me test user created');
+    const meUserId = meInsert.rows[0].id;
+    const meToken = signToken(meUserId);
+
+    const authMeRes = await fetchJson('/api/v1/auth/me', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(authMeRes.status === 200, 'GET /api/v1/auth/me returns HTTP 200');
+    assert(authMeRes.data.user.id === meUserId, 'GET /api/v1/auth/me returns correct user ID');
+    assert(authMeRes.data.user.name === 'Me User', 'GET /api/v1/auth/me returns correct user name');
+    assert(authMeRes.data.user.number === meUserPhone, 'GET /api/v1/auth/me returns normalized phone number');
+    assert(authMeRes.data.user.password_hash === undefined, 'GET /api/v1/auth/me excludes password_hash');
+
+    // 3. Authenticated token for non-existent/deleted user
+    const deletedUserToken = signToken('99999999-9999-4999-8999-999999999999');
+    const missingMeRes = await fetchJson('/api/v1/auth/me', {
+      headers: { Cookie: `token=${deletedUserToken}` },
+    });
+    assert(missingMeRes.status === 404, 'GET /api/v1/auth/me for non-existent user returns HTTP 404 NOT_FOUND');
+    assert(missingMeRes.data.error.code === 'NOT_FOUND', 'Missing user error code is NOT_FOUND');
+
+    // B. GET /api/v1/users (User Directory)
+    // 1. Unauthenticated
+    const unauthUsers = await fetchJson('/api/v1/users');
+    assert(unauthUsers.status === 401, 'GET /api/v1/users without cookie returns HTTP 401');
+
+    // 2. Caller exclusion & field whitelist: create test directory users
+    const dirPhone1 = '+14155551002';
+    const dirPhone2 = '+14155551003';
+    const dirPhone3 = '+14155551004';
+    await pool.query(
+      "INSERT INTO users (name, number, password_hash) VALUES ('Alpha Directory User', $1, 'hash'), ('Beta Directory User', $2, 'hash'), ('Charlie Directory User', $3, 'hash')",
+      [dirPhone1, dirPhone2, dirPhone3]
+    );
+
+    const listRes = await fetchJson('/api/v1/users', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(listRes.status === 200, 'GET /api/v1/users returns HTTP 200');
+    assert(Array.isArray(listRes.data.users), 'Directory returns users array');
+    assert(typeof listRes.data.page === 'object', 'Directory returns page metadata');
+    assert(listRes.data.page.limit === 50, 'Default page limit is 50');
+
+    // Verify caller is excluded
+    const callerFound = listRes.data.users.some((u) => u.id === meUserId);
+    assert(!callerFound, 'Authenticated caller is excluded from user directory');
+
+    // Verify field whitelist: strictly { id, name }, never number, password_hash, or created_at
+    for (const u of listRes.data.users) {
+      assert(typeof u.id === 'string' && u.id.length > 0, 'Directory user has id');
+      assert(typeof u.name === 'string' && u.name.length > 0, 'Directory user has name');
+      assert(u.number === undefined, 'Directory user strictly excludes phone number');
+      assert(u.password_hash === undefined, 'Directory user strictly excludes password_hash');
+      assert(u.created_at === undefined, 'Directory user strictly excludes created_at');
+    }
+
+    // 3. Limit validation: bounds 1-100
+    const zeroLimitRes = await fetchJson('/api/v1/users?limit=0', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(zeroLimitRes.status === 400, 'GET /api/v1/users?limit=0 returns HTTP 400 VALIDATION_ERROR');
+
+    const overLimitRes = await fetchJson('/api/v1/users?limit=101', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(overLimitRes.status === 400, 'GET /api/v1/users?limit=101 returns HTTP 400 VALIDATION_ERROR');
+
+    // 4. Malformed cursor validation
+    const malformedCursorRes = await fetchJson('/api/v1/users?cursor=not-valid-base64!', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(malformedCursorRes.status === 400, 'Malformed cursor returns HTTP 400 VALIDATION_ERROR');
+
+    // 5. Keyset pagination traversal
+    const page1Res = await fetchJson('/api/v1/users?limit=2', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(page1Res.status === 200, 'Page 1 returns HTTP 200');
+    assert(page1Res.data.users.length === 2, 'Page 1 returns exactly 2 users for limit=2');
+    assert(typeof page1Res.data.page.nextCursor === 'string', 'Page 1 exposes nextCursor');
+
+    const decodedNext = decodeCursor(page1Res.data.page.nextCursor);
+    assert(typeof decodedNext.createdAt === 'string' && typeof decodedNext.id === 'string', 'nextCursor decodes to valid ISO timestamp and UUID');
+
+    const page2Res = await fetchJson(`/api/v1/users?limit=2&cursor=${page1Res.data.page.nextCursor}`, {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(page2Res.status === 200, 'Page 2 returns HTTP 200');
+    assert(page2Res.data.users.length >= 1, 'Page 2 returns remaining directory users');
+    // Verify no overlap between Page 1 and Page 2
+    const page1Ids = new Set(page1Res.data.users.map((u) => u.id));
+    for (const u of page2Res.data.users) {
+      assert(!page1Ids.has(u.id), 'Page 2 users are strictly disjoint from Page 1 users');
+    }
+
+    // 6. Name-prefix search
+    const searchRes = await fetchJson('/api/v1/users?search=Alpha', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(searchRes.status === 200, 'Search query returns HTTP 200');
+    assert(searchRes.data.users.some((u) => u.name === 'Alpha Directory User'), 'Search matches prefix "Alpha"');
+    assert(!searchRes.data.users.some((u) => u.name === 'Beta Directory User'), 'Search excludes non-matching names');
+
+    // Search case-insensitivity
+    const caseSearchRes = await fetchJson('/api/v1/users?search=alpha', {
+      headers: { Cookie: `token=${meToken}` },
+    });
+    assert(caseSearchRes.data.users.some((u) => u.name === 'Alpha Directory User'), 'Search is case-insensitive ("alpha")');
+
+    // Cleanup all created test users
+    await pool.query('DELETE FROM users WHERE number IN ($1, $2, $3, $4)', [
+      meUserPhone,
+      dirPhone1,
+      dirPhone2,
+      dirPhone3,
+    ]);
+    console.log('[smoke] Cleaned up TASK-006 test users');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;

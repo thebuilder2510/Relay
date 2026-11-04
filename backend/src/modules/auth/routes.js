@@ -6,6 +6,7 @@ import { signupSchema, signinSchema } from './validator.js';
 import { validate } from '../../core/middleware/validate.js';
 import { validateOrigin } from '../../core/middleware/csrf.js';
 import { createRateLimiter } from '../../core/middleware/rateLimiter.js';
+import { authenticate } from '../../core/middleware/authenticate.js';
 import { extractTokenFromCookie, verifyToken } from '../../core/utils/jwt.js';
 import { asyncHandler } from '../../core/utils/asyncHandler.js';
 import { AppError } from '../../core/errors/appError.js';
@@ -151,4 +152,11 @@ authRouter.post(
   mutationUserLimiter,
   mutationIpLimiter,
   asyncHandler(authController.signout)
+);
+
+// GET /api/v1/auth/me
+authRouter.get(
+  '/me',
+  authenticate,
+  asyncHandler(authController.me)
 );

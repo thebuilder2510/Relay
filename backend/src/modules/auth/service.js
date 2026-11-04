@@ -84,4 +84,23 @@ export const authService = {
     const token = signToken(user.id);
     return { user, token };
   },
+
+  /**
+   * Retrieve current authenticated user profile.
+   *
+   * @param {string} userId - Authenticated user UUID
+   * @returns {Promise<Object>}
+   * @throws {AppError} 404 NOT_FOUND if account does not exist
+   */
+  async me(userId) {
+    const user = await authRepository.findById(userId);
+    if (!user) {
+      throw new AppError(
+        404,
+        ERROR_CODES.NOT_FOUND,
+        'User not found'
+      );
+    }
+    return user;
+  },
 };

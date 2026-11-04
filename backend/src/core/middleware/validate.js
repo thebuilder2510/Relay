@@ -25,3 +25,28 @@ export function validate(schema) {
     return next();
   };
 }
+
+/**
+ * Express middleware to validate request query parameters against a Zod schema.
+ * Replaces req.query with parsed/coerced result on success.
+ * Forwards 400 VALIDATION_ERROR on validation failure.
+ *
+ * @param {import('zod').ZodSchema} schema
+ */
+export function validateQuery(schema) {
+  return (req, res, next) => {
+    const result = schema.safeParse(req.query);
+    if (!result.success) {
+      return next(
+        new AppError(
+          400,
+          ERROR_CODES.VALIDATION_ERROR,
+          'Request validation failed',
+          result.error.format()
+        )
+      );
+    }
+    req.query = result.data;
+    return next();
+  };
+}

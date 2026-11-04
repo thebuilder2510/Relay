@@ -13,6 +13,7 @@ import { validateOrigin } from './core/middleware/csrf.js';
 import { createRateLimiter } from './core/middleware/rateLimiter.js';
 import { authenticate } from './core/middleware/authenticate.js';
 import { authRouter } from './modules/auth/routes.js';
+import { usersRouter } from './modules/users/routes.js';
 import { AppError } from './core/errors/appError.js';
 import { ERROR_CODES } from './core/errors/errorCodes.js';
 
@@ -240,6 +241,99 @@ const openApiSpec = {
         },
       },
     },
+    '/auth/me': {
+      get: {
+        tags: ['Authentication'],
+        summary: 'Get current authenticated user profile',
+        description: 'Returns the current user profile (id, name, number). Requires valid cookie authentication.',
+        responses: {
+          '200': {
+            description: 'Current user profile',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    user: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', format: 'uuid' },
+                        name: { type: 'string' },
+                        number: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '401': { description: 'Missing or invalid authentication token' },
+          '404': { description: 'User account not found' },
+        },
+      },
+    },
+    '/users': {
+      get: {
+        tags: ['Users'],
+        summary: 'List users in directory',
+        description: 'Returns keyset-paginated list of users excluding caller. Contains only public fields (id, name).',
+        parameters: [
+          {
+            name: 'limit',
+            in: 'query',
+            description: 'Number of results (1–100, default 50)',
+            schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+          },
+          {
+            name: 'cursor',
+            in: 'query',
+            description: 'Opaque keyset pagination cursor from previous page',
+            schema: { type: 'string' },
+          },
+          {
+            name: 'search',
+            in: 'query',
+            description: 'Optional case-insensitive name prefix filter',
+            schema: { type: 'string' },
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Paginated user directory',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    users: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string', format: 'uuid' },
+                          name: { type: 'string' },
+                        },
+                      },
+                    },
+                    page: {
+                      type: 'object',
+                      properties: {
+                        limit: { type: 'integer' },
+                        nextCursor: { type: 'string', nullable: true },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Validation error (invalid limit or malformed cursor)' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
   },
 };
 
@@ -250,6 +344,7 @@ app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 // -------------------------------------------------------------
 
 app.use('/api/v1/auth', authRouter);
+app.use('/api/v1/users', usersRouter);
 
 // -------------------------------------------------------------
 // Test-Only Routes (Mounted STRICTLY under NODE_ENV === 'test')
