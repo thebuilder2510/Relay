@@ -43,6 +43,18 @@ const envSchema = z.object({
   ARGON2_MEMORY_KB: z.coerce.number().int().positive().default(19456),
   ARGON2_TIME_COST: z.coerce.number().int().positive().default(2),
   ARGON2_PARALLELISM: z.coerce.number().int().positive().default(1),
+  RATE_LIMIT_HMAC_SECRET: z
+    .string()
+    .min(32, 'RATE_LIMIT_HMAC_SECRET must be at least 32 characters')
+    .optional(),
+}).superRefine((data, ctx) => {
+  if (data.NODE_ENV === 'production' && !data.RATE_LIMIT_HMAC_SECRET) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['RATE_LIMIT_HMAC_SECRET'],
+      message: 'RATE_LIMIT_HMAC_SECRET is required in production and must be at least 32 characters',
+    });
+  }
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -55,5 +67,8 @@ if (!parsed.success) {
 
 export const env = {
   ...parsed.data,
+  RATE_LIMIT_HMAC_SECRET:
+    parsed.data.RATE_LIMIT_HMAC_SECRET ||
+    'dev_only_rate_limit_hmac_secret_fallback_min_32_chars',
   parsedTrustProxy: parseTrustProxy(parsed.data.TRUST_PROXY),
 };

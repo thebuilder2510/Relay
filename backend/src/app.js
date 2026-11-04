@@ -12,6 +12,7 @@ import { errorHandler } from './core/middleware/errorHandler.js';
 import { validateOrigin } from './core/middleware/csrf.js';
 import { createRateLimiter } from './core/middleware/rateLimiter.js';
 import { authenticate } from './core/middleware/authenticate.js';
+import { authRouter } from './modules/auth/routes.js';
 import { AppError } from './core/errors/appError.js';
 import { ERROR_CODES } from './core/errors/errorCodes.js';
 
@@ -110,10 +111,145 @@ const openApiSpec = {
         },
       },
     },
+    '/auth/signup': {
+      post: {
+        tags: ['Authentication'],
+        summary: 'Register a new user',
+        description: 'Registers a new account with canonical E.164 phone number, sets HTTP-only token cookie, and returns user DTO.',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['name', 'number', 'password'],
+                properties: {
+                  name: { type: 'string', example: 'Alice', maxLength: 100 },
+                  number: { type: 'string', example: '+14155552671', description: 'International E.164 phone number with leading +' },
+                  password: { type: 'string', example: 'secure-passphrase-with-unicode', minLength: 12, maxLength: 128 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '201': {
+            description: 'User created successfully',
+            headers: {
+              'Set-Cookie': {
+                schema: { type: 'string', example: 'token=jwt.token.val; Path=/; HttpOnly; SameSite=Lax' },
+              },
+            },
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    user: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', format: 'uuid' },
+                        name: { type: 'string' },
+                        number: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Validation error (invalid phone or password outside 12-128 code points)' },
+          '403': { description: 'Forbidden (missing or untrusted Origin header)' },
+          '409': { description: 'Conflict (phone number already registered)' },
+          '429': { description: 'Rate limit exceeded (IP or identifier limit exceeded)' },
+          '503': { description: 'Required dependency unavailable' },
+        },
+      },
+    },
+    '/auth/signin': {
+      post: {
+        tags: ['Authentication'],
+        summary: 'Authenticate existing user',
+        description: 'Authenticates with canonical E.164 phone number and password, sets HTTP-only token cookie, and returns user DTO.',
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['number', 'password'],
+                properties: {
+                  number: { type: 'string', example: '+14155552671' },
+                  password: { type: 'string', example: 'secure-passphrase-with-unicode', minLength: 12, maxLength: 128 },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: 'Authentication successful',
+            headers: {
+              'Set-Cookie': {
+                schema: { type: 'string', example: 'token=jwt.token.val; Path=/; HttpOnly; SameSite=Lax' },
+              },
+            },
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    user: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', format: 'uuid' },
+                        name: { type: 'string' },
+                        number: { type: 'string' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Validation error' },
+          '401': { description: 'Invalid phone number or password (generic anti-enumeration response)' },
+          '403': { description: 'Forbidden (missing or untrusted Origin header)' },
+          '429': { description: 'Rate limit exceeded' },
+          '503': { description: 'Required dependency unavailable' },
+        },
+      },
+    },
+    '/auth/signout': {
+      post: {
+        tags: ['Authentication'],
+        summary: 'Sign out and clear session cookie',
+        description: 'Clears the HTTP-only token cookie using identical cookie attributes. Idempotent. Unauthenticated requests are unmetered; authenticated requests are charged to general mutation limits.',
+        responses: {
+          '204': {
+            description: 'Session cookie cleared successfully',
+            headers: {
+              'Set-Cookie': {
+                schema: { type: 'string', example: 'token=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax' },
+              },
+            },
+          },
+          '403': { description: 'Forbidden (missing or untrusted Origin header)' },
+          '429': { description: 'Rate limit exceeded (authenticated mutation limit)' },
+          '503': { description: 'Required dependency unavailable' },
+        },
+      },
+    },
   },
 };
 
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+
+// -------------------------------------------------------------
+// Feature Routes
+// -------------------------------------------------------------
+
+app.use('/api/v1/auth', authRouter);
 
 // -------------------------------------------------------------
 // Test-Only Routes (Mounted STRICTLY under NODE_ENV === 'test')
