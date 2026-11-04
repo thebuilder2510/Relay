@@ -4,8 +4,12 @@ import { env } from './config/env.js';
 import { pool } from './config/db.js';
 import { redis } from './config/redis.js';
 import { logger } from './core/utils/logger.js';
+import { createWebSocketGateway, closeWebSocketGateway } from './ws/gateway.js';
 
 const server = http.createServer(app);
+
+// Mount the WebSocket gateway on the shared HTTP server
+createWebSocketGateway({ server });
 
 let isShuttingDown = false;
 
@@ -42,7 +46,11 @@ async function shutdown(signal) {
   watchdog.unref();
 
   try {
-    // 1. Stop accepting new HTTP connections and drain in-flight requests
+    // 1. Close WebSocket gateway, terminate connections, and stop new upgrades
+    await closeWebSocketGateway();
+    logger.info('WebSocket gateway closed');
+
+    // 2. Stop accepting new HTTP connections and drain in-flight requests
     await new Promise((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });

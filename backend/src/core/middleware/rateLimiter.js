@@ -14,6 +14,66 @@ return { current, ttl }
 `;
 
 /**
+ * Atomically consumes a rate limit counter in Redis.
+ * Fails closed with 503 AppError if Redis is offline, times out, or errors.
+ *
+ * @param {Object} options
+ * @param {string} options.key - Redis key string
+ * @param {number} options.windowSeconds - Window in seconds
+ * @param {number} options.maxRequests - Max requests allowed
+ * @param {string} [options.dimensionName='global'] - Dimension name for logging
+ * @returns {Promise<{ allowed: boolean, current: number, ttl: number, retryAfter: number }>}
+ */
+export async function consumeRateLimit({
+  key,
+  windowSeconds,
+  maxRequests,
+  dimensionName = 'global',
+}) {
+  if (!env.RATE_LIMIT_ENABLED) {
+    return { allowed: true, current: 0, ttl: windowSeconds, retryAfter: 0 };
+  }
+
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error('Rate limiter Redis operation timed out')),
+      2000
+    );
+  });
+
+  try {
+    const evalPromise = (async () => {
+      if (redis.status !== 'ready' && redis.status !== 'connecting') {
+        await redis.connect().catch(() => {});
+      }
+      return await redis.eval(RATE_LIMIT_LUA, 1, key, windowSeconds);
+    })();
+
+    const [current, ttl] = await Promise.race([evalPromise, timeoutPromise]);
+    const allowed = current <= maxRequests;
+    const retryAfter = ttl > 0 ? ttl : windowSeconds;
+
+    return { allowed, current, ttl, retryAfter };
+  } catch (err) {
+    if (err instanceof AppError) {
+      throw err;
+    }
+    logger.error(
+      { err: err.message, dimension: dimensionName, key },
+      'Rate limiter Redis failure: failing closed'
+    );
+    throw new AppError(
+      503,
+      ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+      'Required dependency unavailable'
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Reusable rate-limiter primitive supporting independent dimensions.
  * Fails closed with 503 DEPENDENCY_UNAVAILABLE if Redis is offline or errors.
  *
@@ -42,26 +102,18 @@ export function createRateLimiter({
 
     const key = `relay:ratelimit:${dimensionName}:${identifier}`;
 
-    let timer;
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('Rate limiter Redis operation timed out')), 2000);
-    });
-
     try {
-      const evalPromise = (async () => {
-        if (redis.status !== 'ready' && redis.status !== 'connecting') {
-          await redis.connect().catch(() => {});
-        }
-        return await redis.eval(RATE_LIMIT_LUA, 1, key, windowSeconds);
-      })();
-
-      const [current, ttl] = await Promise.race([evalPromise, timeoutPromise]);
+      const { allowed, current, retryAfter } = await consumeRateLimit({
+        key,
+        windowSeconds,
+        maxRequests,
+        dimensionName,
+      });
 
       res.setHeader('X-RateLimit-Limit', maxRequests);
       res.setHeader('X-RateLimit-Remaining', Math.max(0, maxRequests - current));
 
-      if (current > maxRequests) {
-        const retryAfter = ttl > 0 ? ttl : windowSeconds;
+      if (!allowed) {
         res.setHeader('Retry-After', retryAfter);
         return next(
           new AppError(
@@ -75,22 +127,7 @@ export function createRateLimiter({
 
       return next();
     } catch (err) {
-      if (err instanceof AppError) {
-        return next(err);
-      }
-      logger.error(
-        { err: err.message, dimension: dimensionName, key },
-        'Rate limiter Redis failure: failing closed'
-      );
-      return next(
-        new AppError(
-          503,
-          ERROR_CODES.DEPENDENCY_UNAVAILABLE,
-          'Required dependency unavailable'
-        )
-      );
-    } finally {
-      clearTimeout(timer);
+      return next(err);
     }
   };
 }

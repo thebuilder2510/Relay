@@ -12,8 +12,9 @@ Create the WebSocket gateway on the existing Node HTTP server, including pre-upg
 
 - TASK-003: Express/HTTP server, validated configuration, Redis clients, error handling, and graceful-shutdown foundation.
 - TASK-004: shared JWT verification and expiry helpers.
+- TASK-005: Cookie authentication, Origin/CSRF conventions, and Redis-backed rate limiting.
 
-TASK-005 is not a hard dependency for the gateway foundation; the gateway uses the JWT verification and cookie parsing primitives already established.
+TASK-006 is not a dependency.
 
 ## Canonical configuration
 
@@ -49,7 +50,7 @@ Resolve client IP according to the approved `TRUST_PROXY=false` default and expl
    - Resolve the authenticated user only from the verified JWT.
    - Apply the Redis-backed handshake-attempt limits before upgrade.
    - Enforce simultaneous connection limits of 5 per user and 20 per IP.
-   - Enforce the 10-second handshake timeout and request-size limits.
+   - Enforce the 10-second handshake timeout: set socket timeout on raw upgrade socket and explicitly destroy the socket on timeout; clear the timeout after successful upgrade and on rejection/cleanup.
 3. Reject unauthorized or invalid upgrades with an appropriate HTTP status before `101 Switching Protocols` whenever possible.
 4. On successful upgrade, assign a cryptographically random connection ID and register the socket in a process-local `Map<userId, Set<WebSocket>>`. This map is for local connection routing only, not global presence truth.
 5. Store user ID, connection ID, JWT `exp`, client IP, timers, and cleanup state on the connection.
@@ -63,7 +64,7 @@ Resolve client IP according to the approved `TRUST_PROXY=false` default and expl
    ```
 7. Use snake_case event names. Return the documented structured protocol errors for malformed JSON (`INVALID_JSON`), unknown event (`UNKNOWN_EVENT`), and unsupported event (`UNSUPPORTED_EVENT`). Do not dispatch invalid payloads.
 8. Schedule socket closure at JWT expiry using close code `4001` and reason `AUTH_EXPIRED`. Clear the expiry timer on every cleanup path.
-9. Integrate socket cleanup with graceful shutdown. Stop accepting new upgrades, close active sockets, and release timers/resources.
+9. Integrate socket cleanup with graceful shutdown. Stop accepting new upgrades, send close code `1001` to active sockets, wait for a bounded grace period, terminate remaining sockets, clear registry state, and finish WebSocket server shutdown so shutdown cannot hang indefinitely.
 10. Ensure cleanup is idempotent and handles close/error during partial initialization.
 11. Extend the existing `scripts/smoke.js` with authenticated connection, rejected authentication/Origin, protocol validation, frame limit, connection limit, and test-only expiry checks where safely practical.
 

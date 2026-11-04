@@ -1,6 +1,6 @@
-import { env } from '../../config/env.js';
 import { AppError } from '../errors/appError.js';
 import { ERROR_CODES } from '../errors/errorCodes.js';
+import { isAllowedOrigin } from '../utils/origin.js';
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -23,10 +23,8 @@ export function validateOrigin(req, res, next) {
     );
   }
 
-  const allowedOrigins = env.CORS_ORIGIN.split(',').map((o) => o.trim());
-
   // Reject untrusted Origin
-  if (!allowedOrigins.includes(originHeader)) {
+  if (!isAllowedOrigin(originHeader)) {
     return next(
       new AppError(
         403,

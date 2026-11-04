@@ -1,4 +1,5 @@
 import http from 'http';
+import net from 'net';
 import jwt from 'jsonwebtoken';
 
 // Ensure test environment before importing app
@@ -14,6 +15,10 @@ const { DUMMY_ARGON2_HASH, DUMMY_ARGON2_PASSWORD } = await import('../src/module
 const { hashRateLimitIdentifier } = await import('../src/modules/auth/routes.js');
 const { decodeCursor } = await import('../src/core/utils/pagination.js');
 const { env } = await import('../src/config/env.js');
+const { createWebSocketGateway, closeWebSocketGateway } = await import('../src/ws/gateway.js');
+const { connectionManager } = await import('../src/ws/connectionManager.js');
+const { getClientIp } = await import('../src/core/utils/ip.js');
+const { WebSocket } = await import('ws');
 
 const BASE_URL = `http://127.0.0.1:${process.env.PORT}`;
 let server;
@@ -39,6 +44,51 @@ async function fetchJson(path, options = {}) {
   return { status: res.status, headers: res.headers, data };
 }
 
+function connectWs({
+  path = '/ws',
+  token = null,
+  origin = 'http://localhost:5173',
+  extraHeaders = {},
+  timeoutMs = 4000,
+} = {}) {
+  return new Promise((resolve, reject) => {
+    const wsUrl = `ws://127.0.0.1:${process.env.PORT}${path}`;
+    const headers = { ...extraHeaders };
+    if (origin !== null) headers.Origin = origin;
+    if (token) headers.Cookie = `token=${token}`;
+
+    const ws = new WebSocket(wsUrl, { headers });
+
+    const timer = setTimeout(() => {
+      try {
+        ws.terminate();
+      } catch {}
+      reject(new Error(`WebSocket connection timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    ws.on('open', () => {
+      clearTimeout(timer);
+      resolve(ws);
+    });
+
+    ws.on('unexpected-response', (req, res) => {
+      clearTimeout(timer);
+      let body = '';
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        reject({ status: res.statusCode, headers: res.headers, body });
+      });
+    });
+
+    ws.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
 async function runSmokeTests() {
   console.log('--- Starting Relay V1 Cumulative Smoke Tests ---');
 
@@ -47,8 +97,9 @@ async function runSmokeTests() {
   const initialKeys = await redis.keys('relay:ratelimit:*');
   if (initialKeys.length > 0) await redis.del(...initialKeys);
 
-  // Start ephemeral HTTP server
+  // Start ephemeral HTTP server and attach WebSocket gateway
   server = http.createServer(app);
+  createWebSocketGateway({ server });
   await new Promise((resolve) => server.listen(process.env.PORT, resolve));
   console.log(`[smoke] Test server listening on ${BASE_URL}`);
 
@@ -850,12 +901,335 @@ async function runSmokeTests() {
     );
     console.log('[smoke] Cleaned up TASK-007 test messages and test users');
 
+    // ---------------------------------------------------------
+    // 11. WebSocket Gateway Foundation (TASK-008)
+    // ---------------------------------------------------------
+    console.log('[smoke] Running TASK-008 WebSocket Gateway Foundation checks...');
+
+    // Create test user for WebSocket tests
+    const wsPhone = '+14155558001';
+    await pool.query('DELETE FROM users WHERE number = $1', [wsPhone]);
+    const wsUserInsert = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('WebSocket Smoke User', $1, $2)
+       RETURNING id, name, number`,
+      [wsPhone, dummyPasswordHash]
+    );
+    const wsUser = wsUserInsert.rows[0];
+    const wsToken = signToken(wsUser.id);
+
+    // Clear test rate-limit keys in Redis
+    const wsInitialKeys = await redis.keys('relay:ratelimit:ws_handshake:*');
+    if (wsInitialKeys.length > 0) await redis.del(...wsInitialKeys);
+
+    // Negative 1: Missing token cookie rejected with HTTP 401
+    let noCookieErr;
+    try {
+      await connectWs({ token: null });
+    } catch (err) {
+      noCookieErr = err;
+    }
+    assert(noCookieErr?.status === 401, 'WS upgrade without cookie rejected with HTTP 401');
+
+    // Negative 2: Token in query parameter rejected with HTTP 401
+    let queryTokenErr;
+    try {
+      await connectWs({ path: `/ws?token=${wsToken}`, token: null });
+    } catch (err) {
+      queryTokenErr = err;
+    }
+    assert(queryTokenErr?.status === 401, 'WS upgrade with query parameter token rejected with HTTP 401');
+
+    // Negative 3: Malformed token rejected with HTTP 401
+    let malformedTokenErr;
+    try {
+      await connectWs({ token: 'not-a-valid-jwt-token' });
+    } catch (err) {
+      malformedTokenErr = err;
+    }
+    assert(malformedTokenErr?.status === 401, 'WS upgrade with malformed token rejected with HTTP 401');
+
+    // Negative 4: Disallowed Origin rejected with HTTP 403
+    let disallowedOriginErr;
+    try {
+      await connectWs({ token: wsToken, origin: 'http://untrusted-domain.com' });
+    } catch (err) {
+      disallowedOriginErr = err;
+    }
+    assert(disallowedOriginErr?.status === 403, 'WS upgrade with untrusted Origin rejected with HTTP 403');
+
+    // Negative 5: Missing Origin rejected with HTTP 403
+    let missingOriginErr;
+    try {
+      await connectWs({ token: wsToken, origin: null });
+    } catch (err) {
+      missingOriginErr = err;
+    }
+    assert(missingOriginErr?.status === 403, 'WS upgrade with missing Origin rejected with HTTP 403');
+
+    // Negative 6: Non-/ws path rejected with HTTP 404
+    let notFoundErr;
+    try {
+      await connectWs({ path: '/non-ws-path', token: wsToken });
+    } catch (err) {
+      notFoundErr = err;
+    }
+    assert(notFoundErr?.status === 404, 'WS upgrade with non-/ws path rejected with HTTP 404');
+
+    // Positive 1: Successful authenticated upgrade
+    const ws1 = await connectWs({ token: wsToken });
+    assert(ws1.readyState === WebSocket.OPEN, 'Authenticated WebSocket upgraded and opened successfully');
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 1, 'Socket registered in local connectionManager');
+
+    // Frame limit test: Frame > 65,536 bytes causes 1009 closure
+    const frameClosePromise = new Promise((resolve) => {
+      ws1.on('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    ws1.send('x'.repeat(65537));
+    const frameClose = await frameClosePromise;
+    assert(frameClose.code === 1009, 'Frame exceeding 65,536 bytes closes with code 1009');
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 0, 'Closed socket unregistered from connectionManager');
+
+    // Positive 2: Event Envelope and Protocol Errors
+    const ws2 = await connectWs({ token: wsToken });
+
+    // Malformed JSON test
+    const jsonErrPromise = new Promise((resolve) =>
+      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
+    );
+    ws2.send('{ invalid json payload');
+    const jsonErr = await jsonErrPromise;
+    assert(jsonErr.type === 'error', 'Malformed JSON returns error event');
+    assert(jsonErr.payload.code === 'INVALID_JSON', 'Malformed JSON code is INVALID_JSON');
+    assert(jsonErr.requestId === null, 'Malformed JSON requestId is null');
+
+    // Invalid envelope schema (missing requestId)
+    const envErrPromise = new Promise((resolve) =>
+      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
+    );
+    ws2.send(JSON.stringify({ type: 'test_event' }));
+    const envErr = await envErrPromise;
+    assert(envErr.type === 'error', 'Invalid envelope returns error event');
+    assert(envErr.payload.code === 'VALIDATION_ERROR', 'Invalid envelope code is VALIDATION_ERROR');
+
+    // Non-snake_case event type
+    const caseErrPromise = new Promise((resolve) =>
+      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
+    );
+    ws2.send(JSON.stringify({ type: 'notSnakeCase', requestId: crypto.randomUUID(), payload: {} }));
+    const caseErr = await caseErrPromise;
+    assert(caseErr.type === 'error', 'Non-snake_case event type returns error event');
+    assert(caseErr.payload.code === 'VALIDATION_ERROR', 'Non-snake_case code is VALIDATION_ERROR');
+
+    // Unknown event type
+    const testReqId = crypto.randomUUID();
+    const unknownErrPromise = new Promise((resolve) =>
+      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
+    );
+    ws2.send(JSON.stringify({ type: 'unknown_event_type', requestId: testReqId, payload: {} }));
+    const unknownErr = await unknownErrPromise;
+    assert(unknownErr.type === 'error', 'Unknown event returns error event');
+    assert(unknownErr.payload.code === 'UNKNOWN_EVENT', 'Unknown event code is UNKNOWN_EVENT');
+    assert(unknownErr.requestId === testReqId, 'Unknown event preserves client requestId');
+
+    // Idempotent clean close
+    const closePromise = new Promise((resolve) => ws2.on('close', resolve));
+    ws2.close();
+    await closePromise;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 0, 'Closing connection unregisters socket cleanly');
+
+    // Positive 3: JWT Expiry Socket Closure (Code 4001, Reason AUTH_EXPIRED)
+    const shortToken = signToken(wsUser.id, '1s');
+    const wsExpiry = await connectWs({ token: shortToken });
+    const expiryClosePromise = new Promise((resolve) => {
+      wsExpiry.on('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    const expiryClose = await expiryClosePromise;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert(expiryClose.code === 4001, 'JWT expiry closes socket with code 4001');
+    assert(expiryClose.reason === 'AUTH_EXPIRED', 'JWT expiry close reason is AUTH_EXPIRED');
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 0, 'Expired socket cleaned up from connectionManager');
+
+    // Positive 4: Simultaneous Connection Cap (5 per user)
+    const sockets = [];
+    for (let i = 0; i < 5; i++) {
+      sockets.push(await connectWs({ token: wsToken }));
+    }
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 5, '5 concurrent connections opened for user');
+
+    let capErr;
+    try {
+      await connectWs({ token: wsToken });
+    } catch (err) {
+      capErr = err;
+    }
+    assert(capErr?.status === 429, '6th simultaneous connection rejected with HTTP 429');
+
+    // Close all 5 sockets
+    for (const s of sockets) {
+      s.close();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 0, 'All simultaneous user connections closed cleanly');
+
+    // Positive 5: Redis Handshake Rate Limits
+    // User handshake bucket: pre-set to 10
+    await redis.set(`relay:ratelimit:ws_handshake:user:${wsUser.id}`, 10);
+    let userRateErr;
+    try {
+      await connectWs({ token: wsToken });
+    } catch (err) {
+      userRateErr = err;
+    }
+    assert(userRateErr?.status === 429, 'Exceeded user handshake attempt limit returns HTTP 429');
+    await redis.del(`relay:ratelimit:ws_handshake:user:${wsUser.id}`);
+
+    // IP handshake bucket: pre-set to 30
+    await redis.set('relay:ratelimit:ws_handshake:ip:127.0.0.1', 30);
+    let ipRateErr;
+    try {
+      await connectWs({ token: wsToken });
+    } catch (err) {
+      ipRateErr = err;
+    }
+    assert(ipRateErr?.status === 429, 'Exceeded IP handshake attempt limit returns HTTP 429');
+    await redis.del('relay:ratelimit:ws_handshake:ip:127.0.0.1');
+
+    // Positive 6: Redis Outage Fail-Closed
+    const originalEval = redis.eval;
+    redis.eval = async () => {
+      throw new Error('Simulated Redis outage during handshake');
+    };
+    let outageErr;
+    try {
+      await connectWs({ token: wsToken });
+    } catch (err) {
+      outageErr = err;
+    }
+    assert(outageErr?.status === 503, 'Redis outage fails closed with HTTP 503');
+    redis.eval = originalEval;
+
+    // Focused check 1: Handshake timeout explicitly destroys raw socket on stalled handshake
+    const origHandshakeTimeout = env.WS_HANDSHAKE_TIMEOUT_MS;
+    const origHandshakeEval = redis.eval;
+    env.WS_HANDSHAKE_TIMEOUT_MS = 60;
+    // Delay Redis rate-limit evaluation by 200ms to ensure the 60ms socket timeout fires first
+    redis.eval = async (...args) => {
+      await new Promise((r) => setTimeout(r, 200));
+      return origHandshakeEval.apply(redis, args);
+    };
+
+    let timeoutSocketDestroyed = false;
+    try {
+      await connectWs({ token: wsToken, timeoutMs: 1500 });
+    } catch (err) {
+      timeoutSocketDestroyed = true;
+    }
+    assert(timeoutSocketDestroyed, 'Handshake timeout explicitly destroyed stalled raw TCP socket');
+    env.WS_HANDSHAKE_TIMEOUT_MS = origHandshakeTimeout;
+    redis.eval = origHandshakeEval;
+
+    // Focused check 2: Per-IP simultaneous connection cap
+    const origMaxIp = env.WS_MAX_CONNECTIONS_PER_IP;
+    env.WS_MAX_CONNECTIONS_PER_IP = 2;
+    const ipSock1 = await connectWs({ token: wsToken });
+    const ipSock2 = await connectWs({ token: wsToken });
+    let ipCapErr;
+    try {
+      await connectWs({ token: wsToken });
+    } catch (err) {
+      ipCapErr = err;
+    }
+    assert(ipCapErr?.status === 429, 'Per-IP simultaneous connection cap enforced with HTTP 429');
+    ipSock1.close();
+    ipSock2.close();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    env.WS_MAX_CONNECTIONS_PER_IP = origMaxIp;
+
+    // Focused check 3: TRUST_PROXY client IP resolution
+    const fakeReqUntrusted = {
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { 'x-forwarded-for': '203.0.113.195' },
+    };
+    env.parsedTrustProxy = false;
+    assert(getClientIp(fakeReqUntrusted) === '127.0.0.1', 'TRUST_PROXY=false ignores forwarded headers');
+
+    env.parsedTrustProxy = true;
+    assert(getClientIp(fakeReqUntrusted) === '203.0.113.195', 'TRUST_PROXY=true extracts client IP from forwarded header');
+
+    const fakeReqMultiHop = {
+      socket: { remoteAddress: '127.0.0.1' },
+      headers: { 'x-forwarded-for': '203.0.113.195, 198.51.100.1' },
+    };
+    env.parsedTrustProxy = 1;
+    assert(getClientIp(fakeReqMultiHop) === '198.51.100.1', 'TRUST_PROXY=1 respects single trusted proxy hop');
+    env.parsedTrustProxy = false;
+
+    // Focused check 4: User rate limit bucket is never charged for invalid/unverified JWT
+    await redis.del(`relay:ratelimit:ws_handshake:user:${wsUser.id}`);
+    try {
+      await connectWs({ token: 'invalid.jwt.token' });
+    } catch {}
+    const unverifiedCount = await redis.get(`relay:ratelimit:ws_handshake:user:${wsUser.id}`);
+    assert(unverifiedCount === null, 'Unverified JWT handshake does not charge user rate-limit bucket');
+
+    // Focused check 5: Graceful shutdown closes active sockets with code 1001 and rejects new upgrades
+    const shutdownWs = await connectWs({ token: wsToken });
+    const shutdownClosePromise = new Promise((resolve) => {
+      shutdownWs.on('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+    });
+    // Trigger graceful shutdown on gateway
+    const gatewayClosePromise = closeWebSocketGateway(300);
+    const shutdownCloseEvent = await shutdownClosePromise;
+    assert(shutdownCloseEvent.code === 1001, 'Graceful shutdown sends close code 1001 to active sockets');
+    assert(shutdownCloseEvent.reason === 'Server shutting down', 'Graceful shutdown close reason is Server shutting down');
+
+    // New upgrades during/after shutdown rejected with HTTP 503
+    let postShutdownErr;
+    try {
+      await connectWs({ token: wsToken });
+    } catch (err) {
+      postShutdownErr = err;
+    }
+    assert(postShutdownErr?.status === 503, 'New upgrades during/after shutdown rejected with HTTP 503');
+    await gatewayClosePromise;
+
+    // Re-instantiate gateway for ephemeral server tear-down
+    createWebSocketGateway({ server });
+
+    // Focused check 6: Forced shutdown terminates uncooperative client refusing close handshake
+    const stubbornClient = await connectWs({ token: wsToken });
+    // Stub _sender.close on client so it ignores server's 1001 close frame and never sends response
+    stubbornClient._sender.close = () => {};
+
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 1, 'Stubborn client registered in connectionManager');
+
+    const forcedShutdownStart = Date.now();
+    // closeWebSocketGateway(200) waits 200ms grace period, then terminates unclosed sockets
+    await closeWebSocketGateway(200);
+    const shutdownDuration = Date.now() - forcedShutdownStart;
+
+    assert(shutdownDuration >= 200 && shutdownDuration < 1500, 'Forced shutdown finished within bounded grace period');
+    assert(connectionManager.getUserConnectionCount(wsUser.id) === 0, 'Connection manager cleared after forced shutdown');
+    stubbornClient.terminate();
+
+    // Re-instantiate gateway for ephemeral server tear-down
+    createWebSocketGateway({ server });
+
+    // Cleanup TASK-008 test user and rate limit keys
+    await pool.query('DELETE FROM users WHERE number = $1', [wsPhone]);
+    const wsFinalKeys = await redis.keys('relay:ratelimit:ws_handshake:*');
+    if (wsFinalKeys.length > 0) await redis.del(...wsFinalKeys);
+    console.log('[smoke] Cleaned up TASK-008 test user and rate-limit keys');
+
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;
   } catch (err) {
-    console.error('[smoke] Smoke tests failed with error:', err.message, err.cause || '');
+    console.error('[smoke] Smoke tests failed with error:', err.message || err.status || err, err.cause || '');
     process.exitCode = 1;
   } finally {
+    await closeWebSocketGateway().catch(() => {});
     if (server) {
       await new Promise((resolve) => server.close(resolve));
     }

@@ -43,6 +43,11 @@ const envSchema = z.object({
   ARGON2_MEMORY_KB: z.coerce.number().int().positive().default(19456),
   ARGON2_TIME_COST: z.coerce.number().int().positive().default(2),
   ARGON2_PARALLELISM: z.coerce.number().int().positive().default(1),
+  // WebSocket Gateway Configuration
+  WS_MAX_CONNECTIONS_PER_USER: z.coerce.number().int().positive().default(5),
+  WS_MAX_CONNECTIONS_PER_IP: z.coerce.number().int().positive().default(20),
+  WS_HANDSHAKE_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
+  WS_MAX_FRAME_BYTES: z.coerce.number().int().positive().default(65536),
   RATE_LIMIT_HMAC_SECRET: z
     .string()
     .min(32, 'RATE_LIMIT_HMAC_SECRET must be at least 32 characters')
