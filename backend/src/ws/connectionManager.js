@@ -80,6 +80,17 @@ class ConnectionManager {
   }
 
   /**
+   * Returns an array of active local WebSockets for a user.
+   *
+   * @param {string} userId
+   * @returns {Array<import('ws').WebSocket>}
+   */
+  getUserConnections(userId) {
+    const sockets = this.connectionsByUserId.get(userId);
+    return sockets ? Array.from(sockets) : [];
+  }
+
+  /**
    * Get the number of active local connections for an IP.
    *
    * @param {string} ip

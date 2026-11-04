@@ -7,10 +7,22 @@ import { isAllowedOrigin } from '../core/utils/origin.js';
 import { getClientIp } from '../core/utils/ip.js';
 import { consumeRateLimit } from '../core/middleware/rateLimiter.js';
 import { connectionManager } from './connectionManager.js';
-import { wsEnvelopeSchema, formatWsError } from './validator.js';
+import {
+  wsEnvelopeSchema,
+  formatWsError,
+  sendMessagePayloadSchema,
+  formatWsAck,
+  formatWsReceiveMessage,
+} from './validator.js';
+import { messagesService } from '../modules/messages/service.js';
+import { usersService } from '../modules/users/service.js';
+import { AppError } from '../core/errors/appError.js';
+import { ERROR_CODES } from '../core/errors/errorCodes.js';
 
 let wss = null;
 let isShuttingDown = false;
+let currentServer = null;
+let currentUpgradeHandler = null;
 
 /**
  * Rejects an HTTP upgrade request before switching protocols.
@@ -33,6 +45,31 @@ function rejectUpgrade(socket, statusCode, statusText, headers = {}) {
 }
 
 /**
+ * Safely sends a frame over a WebSocket, handling socket readyState, synchronous exceptions,
+ * and asynchronous delivery errors without throwing.
+ *
+ * @param {import('ws').WebSocket} ws
+ * @param {string} frameString - Serialized frame
+ * @returns {boolean} True if write was initiated; false otherwise
+ */
+export function sendWsSafe(ws, frameString) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  try {
+    ws.send(frameString, (err) => {
+      if (err) {
+        logger.warn({ err: err.message, connectionId: ws.id }, 'Async WebSocket send error');
+      }
+    });
+    return true;
+  } catch (err) {
+    logger.warn({ err: err.message, connectionId: ws.id }, 'Sync WebSocket send error');
+    return false;
+  }
+}
+
+/**
  * Creates and mounts the WebSocket gateway on the existing HTTP server.
  *
  * @param {Object} options
@@ -42,12 +79,17 @@ function rejectUpgrade(socket, statusCode, statusText, headers = {}) {
 export function createWebSocketGateway({ server }) {
   isShuttingDown = false;
 
+  if (currentServer && currentUpgradeHandler) {
+    currentServer.removeListener('upgrade', currentUpgradeHandler);
+  }
+  currentServer = server;
+
   wss = new WebSocketServer({
     noServer: true,
     maxPayload: env.WS_MAX_FRAME_BYTES,
   });
 
-  server.on('upgrade', async (req, socket, head) => {
+  currentUpgradeHandler = async (req, socket, head) => {
     // 1. Enforce handshake timeout: destroy raw socket if handshake hangs
     const onTimeout = () => {
       logger.warn('WebSocket handshake timed out; destroying socket');
@@ -184,7 +226,9 @@ export function createWebSocketGateway({ server }) {
       logger.error({ err: err.message }, 'Unexpected error during WebSocket upgrade');
       rejectUpgrade(socket, 500, 'Internal Server Error');
     }
-  });
+  };
+
+  server.on('upgrade', currentUpgradeHandler);
 
   // Connection lifecycle and event dispatch
   wss.on('connection', (ws, req, authContext, clientIp) => {
@@ -231,48 +275,196 @@ export function createWebSocketGateway({ server }) {
     }, msUntilExpiry);
 
     // Frame message handler
-    ws.on('message', (data, isBinary) => {
-      let parsed;
+    ws.on('message', async (data, isBinary) => {
       try {
-        const text = isBinary ? data.toString() : data;
-        parsed = JSON.parse(text);
-      } catch (err) {
-        ws.send(
+        let parsed;
+        try {
+          const text = isBinary ? data.toString() : data;
+          parsed = JSON.parse(text);
+        } catch (err) {
+          sendWsSafe(
+            ws,
+            formatWsError({
+              requestId: null,
+              code: 'INVALID_JSON',
+              message: 'Malformed JSON payload',
+            })
+          );
+          return;
+        }
+
+        const result = wsEnvelopeSchema.safeParse(parsed);
+        if (!result.success) {
+          const reqId =
+            parsed && typeof parsed === 'object' && typeof parsed.requestId === 'string'
+              ? parsed.requestId
+              : null;
+          sendWsSafe(
+            ws,
+            formatWsError({
+              requestId: reqId,
+              code: 'VALIDATION_ERROR',
+              message: 'Invalid event envelope',
+            })
+          );
+          return;
+        }
+
+        const event = result.data;
+
+        if (event.type === 'send_message') {
+          // 1. Strict validation of send_message payload
+          const payloadResult = sendMessagePayloadSchema.safeParse(event.payload);
+          if (!payloadResult.success) {
+            const firstIssue =
+              payloadResult.error.issues[0]?.message || 'Invalid send_message payload';
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: 'VALIDATION_ERROR',
+                message: firstIssue,
+              })
+            );
+            return;
+          }
+
+          const { id, to, content } = payloadResult.data;
+
+          // 2. Redis-backed user message-send rate limit: 30 sends per 60 seconds
+          const rateKey = `relay:ratelimit:message_send:user:${ws.userId}`;
+          let rateCheck;
+          try {
+            rateCheck = await consumeRateLimit({
+              key: rateKey,
+              windowSeconds: 60,
+              maxRequests: 30,
+              dimensionName: 'message_send_user',
+            });
+          } catch (err) {
+            // Redis failure fails closed with DEPENDENCY_UNAVAILABLE
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+                message: 'Rate limiting dependency unavailable',
+              })
+            );
+            return;
+          }
+
+          if (!rateCheck.allowed) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.RATE_LIMITED,
+                message: 'Rate limit exceeded. Please try again later.',
+              })
+            );
+            return;
+          }
+
+          // 3. Persist direct message with atomic PostgreSQL idempotency
+          let sendResult;
+          try {
+            sendResult = await messagesService.sendDirectMessage({
+              senderId: ws.userId,
+              id,
+              to,
+              content,
+            });
+          } catch (err) {
+            if (err instanceof AppError) {
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: err.code,
+                  message: err.message,
+                })
+              );
+            } else {
+              logger.error(
+                { err: err.message, requestId: event.requestId, senderId: ws.userId },
+                'Failed to persist direct message'
+              );
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: ERROR_CODES.INTERNAL_ERROR,
+                  message: 'Internal server error',
+                })
+              );
+            }
+            return;
+          }
+
+          const { isDuplicate, message } = sendResult;
+
+          // 4. Send direct success ACK to sender if socket remains open
+          // ACK delivery failure is handled independently and does not prevent recipient notification
+          sendWsSafe(
+            ws,
+            formatWsAck({
+              requestId: event.requestId,
+              event: 'send_message',
+              status: 'accepted',
+              messageId: message.id,
+            })
+          );
+
+          // 5. Notify local recipient socket(s) on same instance (if not an idempotent duplicate)
+          // Recipient notification proceeds even if sender disconnected or ACK failed
+          if (!isDuplicate) {
+            // Resolve sender display name with safe fallback
+            if (!ws.userName) {
+              try {
+                const senderUser = await usersService.getById(ws.userId);
+                ws.userName = senderUser?.name || 'Unknown';
+              } catch (nameErr) {
+                logger.warn(
+                  { err: nameErr.message, userId: ws.userId },
+                  'Failed to lookup sender display name; using fallback'
+                );
+                ws.userName = 'Unknown';
+              }
+            }
+
+            const notificationFrame = formatWsReceiveMessage({
+              id: message.id,
+              from: message.senderId,
+              name: ws.userName,
+              content: message.content,
+              createdAt: message.createdAt,
+            });
+
+            const recipientSockets = connectionManager.getUserConnections(to);
+            for (const recipientWs of recipientSockets) {
+              sendWsSafe(recipientWs, notificationFrame);
+            }
+          }
+
+          return;
+        }
+
+        // Unsupported event
+        sendWsSafe(
+          ws,
           formatWsError({
-            requestId: null,
-            code: 'INVALID_JSON',
-            message: 'Malformed JSON payload',
+            requestId: event.requestId,
+            code: 'UNKNOWN_EVENT',
+            message: `Unknown or unsupported event: ${event.type}`,
           })
         );
-        return;
-      }
-
-      const result = wsEnvelopeSchema.safeParse(parsed);
-      if (!result.success) {
-        const reqId =
-          parsed && typeof parsed === 'object' && typeof parsed.requestId === 'string'
-            ? parsed.requestId
-            : null;
-        ws.send(
-          formatWsError({
-            requestId: reqId,
-            code: 'VALIDATION_ERROR',
-            message: 'Invalid event envelope',
-          })
+      } catch (unhandledErr) {
+        logger.error(
+          { err: unhandledErr.message },
+          'Unexpected error in WebSocket message listener'
         );
-        return;
       }
-
-      const event = result.data;
-
-      // In TASK-008, all client-to-server messaging events are out of scope
-      ws.send(
-        formatWsError({
-          requestId: event.requestId,
-          code: 'UNKNOWN_EVENT',
-          message: `Unknown or unsupported event: ${event.type}`,
-        })
-      );
     });
   });
 
@@ -326,6 +518,11 @@ export async function closeWebSocketGateway(gracePeriodMs = 2000) {
   await new Promise((resolve) => {
     wss.close(() => resolve());
   });
+
+  if (currentServer && currentUpgradeHandler) {
+    currentServer.removeListener('upgrade', currentUpgradeHandler);
+    currentUpgradeHandler = null;
+  }
 
   logger.info('WebSocket gateway shutdown complete');
 }

@@ -49,4 +49,75 @@ export const messagesRepository = {
     const { rows } = await pool.query(query, values);
     return rows;
   },
+
+  /**
+   * Persists a direct message using atomic PostgreSQL ON CONFLICT (id) DO NOTHING.
+   * If a conflict occurs on id, retrieves the existing row and compares sender_id, receiver_id, and content.
+   *
+   * @param {Object} params
+   * @param {string} params.id - Client-generated message UUID
+   * @param {string} params.senderId - Sender UUID
+   * @param {string} params.receiverId - Recipient UUID
+   * @param {string} params.content - Raw message content (untrimmed)
+   * @returns {Promise<{ status: 'inserted' | 'idempotent_duplicate' | 'conflict', message: Object }>}
+   */
+  async createDirectMessageWithIdempotency({ id, senderId, receiverId, content }) {
+    const insertQuery = `
+      INSERT INTO messages (id, sender_id, receiver_id, content)
+      VALUES ($1, $2, $3, $4)
+      ON CONFLICT (id) DO NOTHING
+      RETURNING
+        id,
+        sender_id,
+        receiver_id,
+        content,
+        created_at,
+        delivered_at,
+        read_at;
+    `;
+    const insertResult = await pool.query(insertQuery, [id, senderId, receiverId, content]);
+
+    if (insertResult.rows.length > 0) {
+      return {
+        status: 'inserted',
+        message: insertResult.rows[0],
+      };
+    }
+
+    const selectQuery = `
+      SELECT
+        id,
+        sender_id,
+        receiver_id,
+        content,
+        created_at,
+        delivered_at,
+        read_at
+      FROM messages
+      WHERE id = $1;
+    `;
+    const selectResult = await pool.query(selectQuery, [id]);
+    const existing = selectResult.rows[0];
+
+    if (!existing) {
+      throw new Error('Concurrent message insertion failed to resolve');
+    }
+
+    const isMatch =
+      existing.sender_id === senderId &&
+      existing.receiver_id === receiverId &&
+      existing.content === content;
+
+    if (isMatch) {
+      return {
+        status: 'idempotent_duplicate',
+        message: existing,
+      };
+    }
+
+    return {
+      status: 'conflict',
+      message: existing,
+    };
+  },
 };

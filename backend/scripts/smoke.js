@@ -1,6 +1,7 @@
 import http from 'http';
 import net from 'net';
 import jwt from 'jsonwebtoken';
+import crypto from 'node:crypto';
 
 // Ensure test environment before importing app
 process.env.NODE_ENV = 'test';
@@ -19,6 +20,8 @@ const { createWebSocketGateway, closeWebSocketGateway } = await import('../src/w
 const { connectionManager } = await import('../src/ws/connectionManager.js');
 const { getClientIp } = await import('../src/core/utils/ip.js');
 const { WebSocket } = await import('ws');
+const { messagesRepository } = await import('../src/modules/messages/repository.js');
+const { usersService } = await import('../src/modules/users/service.js');
 
 const BASE_URL = `http://127.0.0.1:${process.env.PORT}`;
 let server;
@@ -86,6 +89,51 @@ function connectWs({
       clearTimeout(timer);
       reject(err);
     });
+  });
+}
+
+function sendWsRpc(ws, event, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.removeListener('message', onMessage);
+      reject(new Error(`Timeout waiting for RPC response to ${event.type} (${event.requestId})`));
+    }, timeoutMs);
+
+    function onMessage(data) {
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.requestId === event.requestId) {
+          clearTimeout(timer);
+          ws.removeListener('message', onMessage);
+          resolve(msg);
+        }
+      } catch {}
+    }
+
+    ws.on('message', onMessage);
+    ws.send(JSON.stringify(event));
+  });
+}
+
+function waitForWsMessage(ws, predicate, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.removeListener('message', onMessage);
+      reject(new Error('Timeout waiting for matching WebSocket notification frame'));
+    }, timeoutMs);
+
+    function onMessage(data) {
+      try {
+        const msg = JSON.parse(data.toString());
+        if (predicate(msg)) {
+          clearTimeout(timer);
+          ws.removeListener('message', onMessage);
+          resolve(msg);
+        }
+      } catch {}
+    }
+
+    ws.on('message', onMessage);
   });
 }
 
@@ -1222,6 +1270,542 @@ async function runSmokeTests() {
     const wsFinalKeys = await redis.keys('relay:ratelimit:ws_handshake:*');
     if (wsFinalKeys.length > 0) await redis.del(...wsFinalKeys);
     console.log('[smoke] Cleaned up TASK-008 test user and rate-limit keys');
+
+    // =========================================================================
+    // SECTION 12: TASK-009 WebSocket Direct Messaging
+    // =========================================================================
+    console.log('[smoke] Starting Section 12: TASK-009 WebSocket Direct Messaging...');
+
+    const userAPhone = '+19999990091';
+    const userBPhone = '+19999990092';
+    await pool.query('DELETE FROM users WHERE number IN ($1, $2)', [userAPhone, userBPhone]);
+
+    const pwHash = await hashPassword('SecurePass123!');
+    const { rows: [userDirectA] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Alice Direct', $1, $2)
+       RETURNING id, name, number;`,
+      [userAPhone, pwHash]
+    );
+    const { rows: [userDirectB] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Bob Direct', $1, $2)
+       RETURNING id, name, number;`,
+      [userBPhone, pwHash]
+    );
+
+    const tokenDirectA = signToken(userDirectA.id);
+    const tokenDirectB = signToken(userDirectB.id);
+
+    const wsDirectA = await connectWs({ token: tokenDirectA });
+    const wsDirectB = await connectWs({ token: tokenDirectB });
+
+    assert(connectionManager.getUserConnectionCount(userDirectA.id) === 1, 'Sender User A connected and registered');
+    assert(connectionManager.getUserConnectionCount(userDirectB.id) === 1, 'Recipient User B connected and registered');
+
+    // Positive 1: Direct Send, Persistence, Direct Sender ACK, and Same-Instance Notification
+    const msgId1 = crypto.randomUUID();
+    const reqId1 = crypto.randomUUID();
+    const notifPromise1 = waitForWsMessage(wsDirectB, (m) => m.type === 'receive_message' && m.payload?.id === msgId1);
+
+    const ack1 = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: reqId1,
+      payload: {
+        id: msgId1,
+        to: userDirectB.id,
+        content: 'Hello Bob! This is Alice.',
+      },
+    });
+
+    assert(ack1.type === 'ack', 'Valid send_message receives type ack');
+    assert(ack1.requestId === reqId1, 'ACK requestId matches send_message requestId');
+    assert(ack1.payload?.event === 'send_message', 'ACK payload.event is send_message');
+    assert(ack1.payload?.status === 'accepted', 'ACK payload.status is accepted');
+    assert(ack1.payload?.messageId === msgId1, 'ACK payload.messageId contains accepted UUID');
+
+    const notif1 = await notifPromise1;
+    assert(notif1.type === 'receive_message', 'Recipient receives receive_message notification');
+    assert(notif1.payload?.id === msgId1, 'Notification id matches sent messageId');
+    assert(notif1.payload?.from === userDirectA.id, 'Notification from is authenticated sender ID');
+    assert(notif1.payload?.name === 'Alice Direct', 'Notification name is sender display name');
+    assert(notif1.payload?.content === 'Hello Bob! This is Alice.', 'Notification content matches sent text');
+    assert(typeof notif1.payload?.createdAt === 'string', 'Notification createdAt is valid ISO string');
+
+    const { rows: dbRows1 } = await pool.query('SELECT * FROM messages WHERE id = $1', [msgId1]);
+    assert(dbRows1.length === 1, 'Exactly one message row persisted in PostgreSQL');
+    assert(dbRows1[0].sender_id === userDirectA.id, 'Persisted sender_id matches sender');
+    assert(dbRows1[0].receiver_id === userDirectB.id, 'Persisted receiver_id matches recipient');
+    assert(dbRows1[0].content === 'Hello Bob! This is Alice.', 'Persisted content matches original');
+    assert(dbRows1[0].delivered_at === null, 'delivered_at remains null');
+    assert(dbRows1[0].read_at === null, 'read_at remains null');
+
+    // Positive 2: Multiple Recipient Sockets
+    const wsDirectB2 = await connectWs({ token: tokenDirectB });
+    assert(connectionManager.getUserConnectionCount(userDirectB.id) === 2, 'User B has 2 concurrent active sockets');
+
+    const msgIdMulti = crypto.randomUUID();
+    const notifMultiPromise1 = waitForWsMessage(wsDirectB, (m) => m.payload?.id === msgIdMulti);
+    const notifMultiPromise2 = waitForWsMessage(wsDirectB2, (m) => m.payload?.id === msgIdMulti);
+
+    const ackMulti = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdMulti,
+        to: userDirectB.id,
+        content: 'Multi-socket broadcast test',
+      },
+    });
+    assert(ackMulti.payload?.status === 'accepted', 'Sender received accepted ACK for multi-socket recipient');
+
+    const [multiNotif1, multiNotif2] = await Promise.all([notifMultiPromise1, notifMultiPromise2]);
+    assert(multiNotif1.payload?.content === 'Multi-socket broadcast test', 'Recipient socket 1 received notification');
+    assert(multiNotif2.payload?.content === 'Multi-socket broadcast test', 'Recipient socket 2 received notification');
+    wsDirectB2.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    // Positive 3: Content Spacing Preservation
+    const msgIdSpace = crypto.randomUUID();
+    await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdSpace,
+        to: userDirectB.id,
+        content: '   leading and trailing spaces   ',
+      },
+    });
+    const { rows: spaceRows } = await pool.query('SELECT content FROM messages WHERE id = $1', [msgIdSpace]);
+    assert(spaceRows[0].content === '   leading and trailing spaces   ', 'Content preserves exact spacing without silent trimming');
+
+    // Positive 4: Unicode Code Points and Multi-Byte Emojis
+    const msgIdEmoji = crypto.randomUUID();
+    const notifEmojiPromise = waitForWsMessage(wsDirectB, (m) => m.payload?.id === msgIdEmoji);
+    await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgIdEmoji,
+        to: userDirectB.id,
+        content: 'Hello 🌍🎉👋',
+      },
+    });
+    const emojiNotif = await notifEmojiPromise;
+    assert(emojiNotif.payload?.content === 'Hello 🌍🎉👋', 'Multi-byte emoji content preserved and delivered intact');
+
+    // Exactly 4,000 Unicode code points accepted
+    const msgId4000 = crypto.randomUUID();
+    const text4000 = 'A'.repeat(3990) + '🚀'.repeat(10);
+    assert([...text4000].length === 4000, 'Constructed text has exactly 4,000 Unicode code points');
+    const ack4000 = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: msgId4000,
+        to: userDirectB.id,
+        content: text4000,
+      },
+    });
+    assert(ack4000.payload?.status === 'accepted', 'Exactly 4,000 Unicode code points accepted');
+
+    // 4,001 Unicode code points rejected
+    const err4001 = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: userDirectB.id,
+        content: 'A'.repeat(4001),
+      },
+    });
+    assert(err4001.type === 'error' && err4001.payload?.code === 'VALIDATION_ERROR', '4,001 Unicode characters rejected with VALIDATION_ERROR');
+
+    // Negative 1: Empty and Whitespace-Only Content
+    const errEmpty = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: userDirectB.id,
+        content: '',
+      },
+    });
+    assert(errEmpty.payload?.code === 'VALIDATION_ERROR', 'Empty content string rejected with VALIDATION_ERROR');
+
+    const errWhitespace = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: userDirectB.id,
+        content: '   \n\t  ',
+      },
+    });
+    assert(errWhitespace.payload?.code === 'VALIDATION_ERROR', 'Whitespace-only content rejected with VALIDATION_ERROR');
+
+    // Negative 2: Strict Zod Payload Validation
+    // Supplying both id and messageId
+    const errBoth = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        messageId: crypto.randomUUID(),
+        to: userDirectB.id,
+        content: 'Ambiguous payload',
+      },
+    });
+    assert(errBoth.payload?.code === 'VALIDATION_ERROR', 'Payload with both id and messageId rejected by strict schema');
+
+    // Supplying extra unknown property
+    const errExtra = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: userDirectB.id,
+        content: 'Extra field',
+        extraField: 'unrecognized',
+      },
+    });
+    assert(errExtra.payload?.code === 'VALIDATION_ERROR', 'Payload with unrecognized property rejected by strict schema');
+
+    // Supplying messageId instead of id
+    const errOldField = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        messageId: crypto.randomUUID(),
+        to: userDirectB.id,
+        content: 'Legacy alias',
+      },
+    });
+    assert(errOldField.payload?.code === 'VALIDATION_ERROR', 'Payload with messageId instead of id rejected with VALIDATION_ERROR');
+
+    // Malformed UUID for id
+    const errBadId = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: '12345-not-a-uuid',
+        to: userDirectB.id,
+        content: 'Bad UUID',
+      },
+    });
+    assert(errBadId.payload?.code === 'VALIDATION_ERROR', 'Malformed UUID rejected with VALIDATION_ERROR');
+
+    // Negative 3: Target Validation
+    // Self-message
+    const errSelf = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: userDirectA.id,
+        content: 'Talking to myself',
+      },
+    });
+    assert(errSelf.payload?.code === 'VALIDATION_ERROR', 'Sending message to oneself rejected with VALIDATION_ERROR');
+
+    // Nonexistent recipient
+    const errNotFound = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: crypto.randomUUID(),
+        content: 'Message into the void',
+      },
+    });
+    assert(errNotFound.payload?.code === 'NOT_FOUND', 'Sending message to nonexistent user rejected with NOT_FOUND');
+
+    // Negative 4: User Message Send Rate Limit (30 sends per 60s)
+    const userSendRateKey = `relay:ratelimit:message_send:user:${userDirectA.id}`;
+    await redis.set(userSendRateKey, 30);
+    const errRate = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: crypto.randomUUID(),
+        to: userDirectB.id,
+        content: 'Should be rate limited',
+      },
+    });
+    assert(errRate.payload?.code === 'RATE_LIMITED', '31st message send in window rejected with RATE_LIMITED');
+    await redis.del(userSendRateKey);
+
+    // Negative 4b: Redis Outage During Send Rate Limit
+    const origRedisEval = redis.eval;
+    redis.eval = async () => {
+      throw new Error('Simulated Redis outage during send_message rate limit');
+    };
+
+    const redisOutageMsgId = crypto.randomUUID();
+    let redisOutageNotifCount = 0;
+    const redisOutageNotifHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.payload?.id === redisOutageMsgId) redisOutageNotifCount++;
+      } catch {}
+    };
+    wsDirectB.on('message', redisOutageNotifHandler);
+
+    const redisOutageRes = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: redisOutageMsgId,
+        to: userDirectB.id,
+        content: 'Should fail due to Redis outage',
+      },
+    });
+
+    // Restore Redis immediately
+    redis.eval = origRedisEval;
+
+    assert(redisOutageRes.type === 'error', 'Redis outage returns error frame');
+    assert(redisOutageRes.payload?.code === 'DEPENDENCY_UNAVAILABLE', 'Redis outage code is DEPENDENCY_UNAVAILABLE');
+    assert(redisOutageRes.payload?.status !== 'accepted', 'No success ACK sent on Redis outage');
+
+    await new Promise((r) => setTimeout(r, 100));
+    wsDirectB.removeListener('message', redisOutageNotifHandler);
+    assert(redisOutageNotifCount === 0, 'No recipient notification sent on Redis outage');
+
+    const { rows: redisOutageRows } = await pool.query(
+      'SELECT count(*)::int AS count FROM messages WHERE id = $1',
+      [redisOutageMsgId]
+    );
+    assert(redisOutageRows[0].count === 0, 'No message persisted in PostgreSQL on Redis outage');
+
+    // Positive 5: Sequential Idempotency
+    const seqMsgId = crypto.randomUUID();
+    const notifSeqPromise = waitForWsMessage(wsDirectB, (m) => m.payload?.id === seqMsgId);
+    const ackSeq1 = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: seqMsgId,
+        to: userDirectB.id,
+        content: 'Sequential Idempotency Test',
+      },
+    });
+    assert(ackSeq1.payload?.status === 'accepted', 'First sequential send accepted');
+    await notifSeqPromise;
+
+    // Listen to confirm no duplicate notification arrives on retry
+    let dupNotifReceived = false;
+    const dupHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.payload?.id === seqMsgId) dupNotifReceived = true;
+      } catch {}
+    };
+    wsDirectB.on('message', dupHandler);
+
+    const ackSeq2 = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: seqMsgId,
+        to: userDirectB.id,
+        content: 'Sequential Idempotency Test',
+      },
+    });
+    assert(ackSeq2.payload?.status === 'accepted', 'Identical sequential retry returns accepted ACK');
+    await new Promise((r) => setTimeout(r, 100));
+    wsDirectB.removeListener('message', dupHandler);
+    assert(!dupNotifReceived, 'Idempotent retry does not emit duplicate notification to recipient');
+
+    const { rows: seqRows } = await pool.query('SELECT count(*)::int AS count FROM messages WHERE id = $1', [seqMsgId]);
+    assert(seqRows[0].count === 1, 'Only exactly 1 row exists in DB after idempotent retry');
+
+    // Negative 5: Conflicting Idempotency
+    const errConflict = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: {
+        id: seqMsgId,
+        to: userDirectB.id,
+        content: 'Conflicting content with same message id',
+      },
+    });
+    assert(errConflict.payload?.code === 'IDEMPOTENCY_CONFLICT', 'Reusing message id with different content returns IDEMPOTENCY_CONFLICT');
+
+    // Positive 6: Concurrent Identical Idempotency
+    const concIdenticalId = crypto.randomUUID();
+    let concNotifCount = 0;
+    const concNotifHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.payload?.id === concIdenticalId) concNotifCount++;
+      } catch {}
+    };
+    wsDirectB.on('message', concNotifHandler);
+
+    const p1 = sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: concIdenticalId, to: userDirectB.id, content: 'Concurrent identical payload' },
+    });
+    const p2 = sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: concIdenticalId, to: userDirectB.id, content: 'Concurrent identical payload' },
+    });
+    const [resConc1, resConc2] = await Promise.all([p1, p2]);
+    assert(resConc1.payload?.status === 'accepted', 'Concurrent identical request 1 accepted');
+    assert(resConc2.payload?.status === 'accepted', 'Concurrent identical request 2 accepted');
+    const { rows: concIdentRows } = await pool.query('SELECT count(*)::int AS count FROM messages WHERE id = $1', [concIdenticalId]);
+    assert(concIdentRows[0].count === 1, 'Concurrent identical sends produced exactly 1 database row without conflict error');
+
+    // Verify recipient receives exactly one notification
+    await new Promise((r) => setTimeout(r, 100));
+    wsDirectB.removeListener('message', concNotifHandler);
+    assert(concNotifCount === 1, 'Concurrent identical sends produced exactly one recipient notification');
+
+    // Negative 6: Concurrent Conflicting Idempotency
+    const concConflictId = crypto.randomUUID();
+    const cp1 = sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: concConflictId, to: userDirectB.id, content: 'Content Branch Alpha' },
+    });
+    const cp2 = sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: concConflictId, to: userDirectB.id, content: 'Content Branch Beta' },
+    });
+    const [cRes1, cRes2] = await Promise.all([cp1, cp2]);
+    const hasAccepted = cRes1.payload?.status === 'accepted' || cRes2.payload?.status === 'accepted';
+    const hasConflict = cRes1.payload?.code === 'IDEMPOTENCY_CONFLICT' || cRes2.payload?.code === 'IDEMPOTENCY_CONFLICT';
+    assert(hasAccepted && hasConflict, 'Concurrent conflicting sends resolved to 1 accepted and 1 IDEMPOTENCY_CONFLICT');
+    const { rows: concConfRows } = await pool.query('SELECT count(*)::int AS count FROM messages WHERE id = $1', [concConflictId]);
+    assert(concConfRows[0].count === 1, 'Concurrent conflicting sends produced exactly 1 database row');
+
+    // Resilience 1: Deterministic Sender Disconnect After DB Commit
+    const origCreateForDisc = messagesRepository.createDirectMessageWithIdempotency;
+    const wsTempA = await connectWs({ token: tokenDirectA });
+    const discMsgId = crypto.randomUUID();
+
+    let discNotifCount = 0;
+    const discNotifHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.payload?.id === discMsgId) discNotifCount++;
+      } catch {}
+    };
+    wsDirectB.on('message', discNotifHandler);
+
+    // Test synchronization hook: triggers after DB commit finishes, before gateway attempts ACK delivery
+    messagesRepository.createDirectMessageWithIdempotency = async function (...args) {
+      const result = await origCreateForDisc.apply(messagesRepository, args);
+      if (args[0]?.id === discMsgId) {
+        // Database commit has completed; terminate sender socket before ACK delivery begins
+        wsTempA.terminate();
+        // Give event loop a short pause to ensure sender socket destruction is registered
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return result;
+    };
+
+    wsTempA.send(JSON.stringify({
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: discMsgId, to: userDirectB.id, content: 'Sender disconnect resilience test' },
+    }));
+
+    // Wait for recipient to receive notification
+    await waitForWsMessage(wsDirectB, (m) => m.payload?.id === discMsgId);
+
+    // Confirm recipient receives exactly one notification
+    await new Promise((r) => setTimeout(r, 100));
+    wsDirectB.removeListener('message', discNotifHandler);
+    messagesRepository.createDirectMessageWithIdempotency = origCreateForDisc;
+
+    assert(discNotifCount === 1, 'Recipient received exactly one notification after deterministic sender disconnect');
+    const { rows: discDbRows } = await pool.query('SELECT count(*)::int AS count FROM messages WHERE id = $1', [discMsgId]);
+    assert(discDbRows[0].count === 1, 'Exactly one message row exists in PostgreSQL despite sender disconnect');
+
+    // Resilience 2: Recipient Disconnect During Delivery
+    const wsTempB = await connectWs({ token: tokenDirectB });
+    wsTempB.terminate();
+    const recipDiscMsgId = crypto.randomUUID();
+    const recipAck = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: recipDiscMsgId, to: userDirectB.id, content: 'Recipient disconnect test' },
+    });
+    assert(recipAck.payload?.status === 'accepted', 'Sender ACK succeeds even if recipient socket terminated');
+
+    // Resilience 3: Display-Name Lookup Failure Safe Fallback
+    const origGetById = usersService.getById;
+    usersService.getById = async (id) => {
+      if (id === userDirectA.id) throw new Error('Simulated DB error during display-name lookup');
+      return origGetById(id);
+    };
+
+    const wsFreshA = await connectWs({ token: tokenDirectA });
+    const fallbackMsgId = crypto.randomUUID();
+    const fallbackNotifPromise = waitForWsMessage(wsDirectB, (m) => m.payload?.id === fallbackMsgId);
+
+    const fallbackAck = await sendWsRpc(wsFreshA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: fallbackMsgId, to: userDirectB.id, content: 'Fallback name test' },
+    });
+    assert(fallbackAck.payload?.status === 'accepted', 'Message send succeeds when display-name lookup fails');
+
+    const fallbackNotif = await fallbackNotifPromise;
+    assert(fallbackNotif.payload?.name === 'Unknown', 'Notification uses safe fallback Unknown when name lookup fails');
+    usersService.getById = origGetById;
+    wsFreshA.close();
+
+    // Resilience 4: Database Persistence Failure
+    const origCreate = messagesRepository.createDirectMessageWithIdempotency;
+    messagesRepository.createDirectMessageWithIdempotency = async () => {
+      throw new Error('Simulated DB persistence failure');
+    };
+
+    const dbFailMsgId = crypto.randomUUID();
+    let dbFailNotifCount = 0;
+    const dbFailNotifHandler = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.payload?.id === dbFailMsgId) dbFailNotifCount++;
+      } catch {}
+    };
+    wsDirectB.on('message', dbFailNotifHandler);
+
+    const dbFailRes = await sendWsRpc(wsDirectA, {
+      type: 'send_message',
+      requestId: crypto.randomUUID(),
+      payload: { id: dbFailMsgId, to: userDirectB.id, content: 'Should fail' },
+    });
+    messagesRepository.createDirectMessageWithIdempotency = origCreate;
+
+    assert(dbFailRes.type === 'error', 'Database persistence failure returns error envelope');
+    assert(dbFailRes.payload?.code === 'INTERNAL_ERROR', 'Database persistence failure code is INTERNAL_ERROR');
+    assert(dbFailRes.payload?.status !== 'accepted', 'No success ACK sent on database persistence failure');
+
+    await new Promise((r) => setTimeout(r, 100));
+    wsDirectB.removeListener('message', dbFailNotifHandler);
+    assert(dbFailNotifCount === 0, 'No recipient notification sent on database persistence failure');
+
+    const { rows: dbFailRows } = await pool.query(
+      'SELECT count(*)::int AS count FROM messages WHERE id = $1',
+      [dbFailMsgId]
+    );
+    assert(dbFailRows[0].count === 0, 'No message row exists in PostgreSQL on database persistence failure');
+
+    // Cleanup TASK-009 sockets, messages, users, and rate keys
+    wsDirectA.close();
+    wsDirectB.close();
+    await new Promise((r) => setTimeout(r, 50));
+    await pool.query('DELETE FROM messages WHERE sender_id = $1 OR receiver_id = $1', [userDirectA.id]);
+    await pool.query('DELETE FROM users WHERE number IN ($1, $2)', [userAPhone, userBPhone]);
+    await redis.del(userSendRateKey);
+    console.log('[smoke] Cleaned up TASK-009 test users, messages, and rate keys');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;

@@ -71,4 +71,54 @@ export const messagesService = {
       },
     };
   },
+
+  /**
+   * Sends a direct message from the authenticated sender to a recipient.
+   * Enforces sender !== to, verifies recipient existence, and handles atomic idempotency.
+   *
+   * @param {Object} params
+   * @param {string} params.senderId - Authenticated sender UUID
+   * @param {string} params.id - Client-generated message UUID
+   * @param {string} params.to - Recipient user UUID
+   * @param {string} params.content - Raw message content
+   * @returns {Promise<{ isDuplicate: boolean, message: Object }>}
+   */
+  async sendDirectMessage({ senderId, id, to, content }) {
+    if (to === senderId) {
+      throw new AppError(
+        400,
+        ERROR_CODES.VALIDATION_ERROR,
+        'Cannot send a direct message to yourself'
+      );
+    }
+
+    const recipient = await usersService.getById(to);
+    if (!recipient) {
+      throw new AppError(
+        404,
+        ERROR_CODES.NOT_FOUND,
+        'Recipient user not found'
+      );
+    }
+
+    const result = await messagesRepository.createDirectMessageWithIdempotency({
+      id,
+      senderId,
+      receiverId: to,
+      content,
+    });
+
+    if (result.status === 'conflict') {
+      throw new AppError(
+        409,
+        ERROR_CODES.IDEMPOTENCY_CONFLICT,
+        'Message ID was already used with different parameters'
+      );
+    }
+
+    return {
+      isDuplicate: result.status === 'idempotent_duplicate',
+      message: formatMessageDto(result.message),
+    };
+  },
 };
