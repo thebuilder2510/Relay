@@ -48,6 +48,8 @@ const envSchema = z.object({
   WS_MAX_CONNECTIONS_PER_IP: z.coerce.number().int().positive().default(20),
   WS_HANDSHAKE_TIMEOUT_MS: z.coerce.number().int().positive().default(10000),
   WS_MAX_FRAME_BYTES: z.coerce.number().int().positive().default(65536),
+  // Group Limits
+  GROUP_MAX_MEMBERS: z.coerce.number().int().positive().default(100),
   RATE_LIMIT_HMAC_SECRET: z
     .string()
     .min(32, 'RATE_LIMIT_HMAC_SECRET must be at least 32 characters')

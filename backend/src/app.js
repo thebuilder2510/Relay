@@ -15,6 +15,7 @@ import { authenticate } from './core/middleware/authenticate.js';
 import { authRouter } from './modules/auth/routes.js';
 import { usersRouter } from './modules/users/routes.js';
 import { messagesRouter } from './modules/messages/routes.js';
+import { groupsRouter } from './modules/groups/routes.js';
 import { AppError } from './core/errors/appError.js';
 import { ERROR_CODES } from './core/errors/errorCodes.js';
 
@@ -405,6 +406,292 @@ const openApiSpec = {
         },
       },
     },
+    '/api/v1/groups': {
+      post: {
+        summary: 'Create group',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['name'],
+                properties: {
+                  name: { type: 'string', minLength: 1, maxLength: 100 },
+                  memberIds: {
+                    type: 'array',
+                    items: { type: 'string', format: 'uuid' },
+                    default: [],
+                  },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '201': {
+            description: 'Group created successfully',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    group: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', format: 'uuid' },
+                        name: { type: 'string' },
+                        createdAt: { type: 'string', format: 'date-time' },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Validation error (empty name or capacity exceeded)' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '404': { description: 'One or more referenced users not found' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+      get: {
+        summary: 'List groups',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        responses: {
+          '200': {
+            description: 'List of groups caller belongs to',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    groups: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string', format: 'uuid' },
+                          name: { type: 'string' },
+                          role: { type: 'string', enum: ['ADMIN', 'MEMBER'] },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '401': { description: 'Missing or invalid authentication token' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
+    '/api/v1/groups/{groupId}': {
+      get: {
+        summary: 'Get group details',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        parameters: [
+          {
+            name: 'groupId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Group details with member list',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    group: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', format: 'uuid' },
+                        name: { type: 'string' },
+                        members: {
+                          type: 'array',
+                          items: {
+                            type: 'object',
+                            properties: {
+                              userId: { type: 'string', format: 'uuid' },
+                              name: { type: 'string' },
+                              role: { type: 'string', enum: ['ADMIN', 'MEMBER'] },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '401': { description: 'Missing or invalid authentication token' },
+          '404': { description: 'Group not found or caller not a member (concealed)' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+      delete: {
+        summary: 'Delete group',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        parameters: [
+          {
+            name: 'groupId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+        ],
+        responses: {
+          '204': { description: 'Group deleted successfully' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '403': { description: 'Admin privileges required' },
+          '404': { description: 'Group not found or caller not a member' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
+    '/api/v1/groups/{groupId}/members': {
+      post: {
+        summary: 'Add group member',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        parameters: [
+          {
+            name: 'groupId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['userId'],
+                properties: {
+                  userId: { type: 'string', format: 'uuid' },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '201': { description: 'Member added successfully' },
+          '400': { description: 'Group capacity exceeded' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '403': { description: 'Admin privileges required' },
+          '404': { description: 'Group or target user not found' },
+          '409': { description: 'Target user is already a member' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
+    '/api/v1/groups/{groupId}/members/{userId}': {
+      delete: {
+        summary: 'Remove group member or self-leave',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        parameters: [
+          {
+            name: 'groupId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+          {
+            name: 'userId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+        ],
+        responses: {
+          '204': { description: 'Member removed or left successfully' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '403': { description: 'Admin privileges required to remove another member' },
+          '404': { description: 'Group or member not found' },
+          '409': { description: 'Cannot remove or leave as last admin' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+      patch: {
+        summary: 'Change member role',
+        tags: ['Groups'],
+        security: [{ authCookie: [] }],
+        parameters: [
+          {
+            name: 'groupId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+          {
+            name: 'userId',
+            in: 'path',
+            required: true,
+            schema: { type: 'string', format: 'uuid' },
+          },
+        ],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                required: ['role'],
+                properties: {
+                  role: { type: 'string', enum: ['ADMIN', 'MEMBER'] },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          '200': {
+            description: 'Member role updated successfully',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    member: {
+                      type: 'object',
+                      properties: {
+                        userId: { type: 'string', format: 'uuid' },
+                        role: { type: 'string', enum: ['ADMIN', 'MEMBER'] },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Invalid role' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '403': { description: 'Admin privileges required' },
+          '404': { description: 'Group or member not found' },
+          '409': { description: 'Cannot demote the last admin' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
   },
 };
 
@@ -417,6 +704,7 @@ app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 app.use('/api/v1/auth', authRouter);
 app.use('/api/v1/users', usersRouter);
 app.use('/api/v1/messages', messagesRouter);
+app.use('/api/v1/groups', groupsRouter);
 
 // -------------------------------------------------------------
 // Test-Only Routes (Mounted STRICTLY under NODE_ENV === 'test')

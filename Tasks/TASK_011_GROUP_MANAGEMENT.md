@@ -1,6 +1,6 @@
 # TASK-011: Group Management
 
-**Status:** Not started  
+**Status:** Completed (awaiting developer review)  
 **Task type:** Phase 1 implementation  
 **Learning record:** `docs/learning/TASK_011.md`
 
@@ -47,19 +47,19 @@ Do not add a temporary publisher, `relay:membership` channel, or alternate inval
 
 ## Acceptance criteria
 
-- [ ] All listed group and membership endpoints match `API_SPEC.md`.
-- [ ] Group creation and initial membership insertion are atomic.
-- [ ] Creator is `ADMIN`; added members default to `MEMBER` unless an authorized explicit role is requested.
-- [ ] Duplicate membership returns `409 CONFLICT`.
-- [ ] Non-members cannot access member-only group details.
-- [ ] Non-admins cannot perform admin-only operations.
-- [ ] Members can leave; admins can remove other members.
-- [ ] Last-admin removal, leave, and demotion are rejected with `409 CONFLICT` unless another admin is promoted in the same transaction.
-- [ ] The sole admin can explicitly delete the group.
-- [ ] Approved group-size limit and shared mutation limits are enforced.
-- [ ] Swagger/OpenAPI documents every implemented endpoint.
-- [ ] No membership invalidation publisher is added in this task.
-- [ ] Smoke checks cover the primary group lifecycle and authorization boundaries.
+- [x] All listed group and membership endpoints match `API_SPEC.md`.
+- [x] Group creation and initial membership insertion are atomic.
+- [x] Creator is `ADMIN`; added members default to `MEMBER` unless an authorized explicit role is requested.
+- [x] Duplicate membership returns `409 CONFLICT`.
+- [x] Non-members cannot access member-only group details.
+- [x] Non-admins cannot perform admin-only operations.
+- [x] Members can leave; admins can remove other members.
+- [x] Last-admin removal, leave, and demotion are rejected with `409 CONFLICT` unless another admin is promoted in the same transaction.
+- [x] The sole admin can explicitly delete the group.
+- [x] Approved group-size limit and shared mutation limits are enforced.
+- [x] Swagger/OpenAPI documents every implemented endpoint.
+- [x] No membership invalidation publisher is added in this task.
+- [x] Smoke checks cover the primary group lifecycle and authorization boundaries.
 
 ## Plan-first gate
 

@@ -131,3 +131,26 @@ export function createRateLimiter({
     }
   };
 }
+
+/**
+ * General authenticated mutation rate limits:
+ * - 60 requests per authenticated user per 60 seconds
+ * - 120 requests per client IP per 60 seconds (charged only when user session exists)
+ * Fails closed with 503 DEPENDENCY_UNAVAILABLE on Redis outage.
+ */
+export const mutationUserLimiter = createRateLimiter({
+  keyGenerator: (req) => req.user?.id || null,
+  windowSeconds: 60,
+  maxRequests: 60,
+  dimensionName: 'mutation:user',
+});
+
+export const mutationIpLimiter = createRateLimiter({
+  keyGenerator: (req) => (req.user ? req.ip : null),
+  windowSeconds: 60,
+  maxRequests: 120,
+  dimensionName: 'mutation:ip',
+});
+
+export const authenticatedMutationLimiter = [mutationUserLimiter, mutationIpLimiter];
+

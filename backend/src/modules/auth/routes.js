@@ -5,7 +5,10 @@ import { authController } from './controller.js';
 import { signupSchema, signinSchema } from './validator.js';
 import { validate } from '../../core/middleware/validate.js';
 import { validateOrigin } from '../../core/middleware/csrf.js';
-import { createRateLimiter } from '../../core/middleware/rateLimiter.js';
+import {
+  createRateLimiter,
+  authenticatedMutationLimiter,
+} from '../../core/middleware/rateLimiter.js';
 import { authenticate } from '../../core/middleware/authenticate.js';
 import { extractTokenFromCookie, verifyToken } from '../../core/utils/jwt.js';
 import { asyncHandler } from '../../core/utils/asyncHandler.js';
@@ -103,23 +106,6 @@ const signinIdentifierLimiter = createRateLimiter({
   dimensionName: 'signin:identifier',
 });
 
-// General authenticated mutation limits (applied to signout only when authenticated)
-// 60 requests per authenticated user per 60 seconds
-const mutationUserLimiter = createRateLimiter({
-  keyGenerator: (req) => req.user?.id || null,
-  windowSeconds: 60,
-  maxRequests: 60,
-  dimensionName: 'mutation:user',
-});
-
-// 120 requests per client IP per 60 seconds (charged only when user session exists)
-const mutationIpLimiter = createRateLimiter({
-  keyGenerator: (req) => (req.user ? req.ip : null),
-  windowSeconds: 60,
-  maxRequests: 120,
-  dimensionName: 'mutation:ip',
-});
-
 // -------------------------------------------------------------
 // Auth Routes
 // -------------------------------------------------------------
@@ -149,8 +135,7 @@ authRouter.post(
   '/signout',
   validateOrigin,
   authenticateOptional,
-  mutationUserLimiter,
-  mutationIpLimiter,
+  ...authenticatedMutationLimiter,
   asyncHandler(authController.signout)
 );
 

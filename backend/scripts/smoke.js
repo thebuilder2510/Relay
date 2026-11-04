@@ -2335,6 +2335,482 @@ async function runSmokeTests() {
     if (pubsubRateKeys.length > 0) await redis.del(...pubsubRateKeys);
     console.log('[smoke] Cleaned up TASK-010 test users, messages, and rate keys');
 
+    // =========================================================================
+    // SECTION 14: TASK-011 Group Management
+    // =========================================================================
+    console.log('[smoke] Starting Section 14: TASK-011 Group Management...');
+
+    // Clean up any lingering groups or users from previous runs
+    await pool.query("DELETE FROM groups WHERE name LIKE 'Smoke Group%' OR name LIKE 'Capacity Group%' OR name LIKE 'Cascade Group%' OR name LIKE 'Header Check Group%'");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999911%'");
+
+    const pwHashGroup = await hashPassword('SecureGroupPass123!');
+
+    // Create primary test users: Admin, M1, M2, NonMember, Admin2
+    const { rows: [userGAdmin] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Admin User', '+19999110001', $1)
+       RETURNING id, name, number;`,
+      [pwHashGroup]
+    );
+    const { rows: [userGM1] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Member One', '+19999110002', $1)
+       RETURNING id, name, number;`,
+      [pwHashGroup]
+    );
+    const { rows: [userGM2] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Member Two', '+19999110003', $1)
+       RETURNING id, name, number;`,
+      [pwHashGroup]
+    );
+    const { rows: [userGNonMember] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Non Member', '+19999110004', $1)
+       RETURNING id, name, number;`,
+      [pwHashGroup]
+    );
+    const { rows: [userGAdmin2] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Admin Two', '+19999110005', $1)
+       RETURNING id, name, number;`,
+      [pwHashGroup]
+    );
+
+    const tokenGAdmin = signToken(userGAdmin.id);
+    const tokenGM1 = signToken(userGM1.id);
+    const tokenGM2 = signToken(userGM2.id);
+    const tokenGNonMember = signToken(userGNonMember.id);
+    const tokenGAdmin2 = signToken(userGAdmin2.id);
+
+    // 14.1 Initial group creation: Deduplication, creator exclusion, capacity check, and atomic rollback
+    // Negative 1: Missing referenced user rolls back entire transaction
+    const missingUserRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Smoke Group Ghost',
+        memberIds: ['00000000-0000-4000-a000-000000000099'],
+      }),
+    });
+    assert(missingUserRes.status === 404, 'Group creation with missing user returns HTTP 404');
+    assert(missingUserRes.data?.error?.code === 'NOT_FOUND', 'Group creation with missing user returns ERROR_CODES.NOT_FOUND');
+    const { rows: ghostRows } = await pool.query("SELECT id FROM groups WHERE name = 'Smoke Group Ghost'");
+    assert(ghostRows.length === 0, 'No group row is persisted when initial user lookup fails');
+
+    // Negative 2: Total capacity exceeded on creation (> 100)
+    const oversizedMemberIds = Array.from({ length: 101 }, () => crypto.randomUUID());
+    const capacityCreateRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Smoke Group Oversized',
+        memberIds: oversizedMemberIds,
+      }),
+    });
+    assert(capacityCreateRes.status === 400, 'Group creation exceeding capacity returns HTTP 400');
+    assert(capacityCreateRes.data?.error?.code === 'VALIDATION_ERROR', 'Group creation exceeding capacity returns VALIDATION_ERROR');
+
+    // Positive 1: Deduplication, creator exclusion, and atomic creation
+    const createRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Smoke Group Alpha',
+        memberIds: [userGAdmin.id, userGM1.id, userGM1.id, userGM2.id],
+      }),
+    });
+    assert(createRes.status === 201, 'Group creation returns HTTP 201 Created');
+    assert(createRes.data?.group?.name === 'Smoke Group Alpha', 'Created group name matches');
+    assert(typeof createRes.data?.group?.id === 'string', 'Created group returns UUID id');
+    const groupId = createRes.data.group.id;
+
+    // Verify initial members in DB (creator is ADMIN, M1 and M2 are MEMBER, total count is 3)
+    const { rows: initialMemberRows } = await pool.query(
+      'SELECT user_id, role FROM group_members WHERE group_id = $1 ORDER BY joined_at ASC',
+      [groupId]
+    );
+    assert(initialMemberRows.length === 3, 'Group has exactly 3 initial members (creator not duplicated, memberIds deduped)');
+    assert(initialMemberRows.find((m) => m.user_id === userGAdmin.id)?.role === 'ADMIN', 'Creator has ADMIN role');
+    assert(initialMemberRows.find((m) => m.user_id === userGM1.id)?.role === 'MEMBER', 'Member 1 has MEMBER role');
+    assert(initialMemberRows.find((m) => m.user_id === userGM2.id)?.role === 'MEMBER', 'Member 2 has MEMBER role');
+
+    // 14.2 Group listing: GET /api/v1/groups
+    const listAdminRes = await fetchJson('/api/v1/groups', {
+      headers: { Cookie: `token=${tokenGAdmin}` },
+    });
+    assert(listAdminRes.status === 200, 'List groups as admin returns HTTP 200');
+    assert(listAdminRes.data?.groups?.some((g) => g.id === groupId && g.role === 'ADMIN'), 'Admin lists group with role ADMIN');
+
+    const listM1Res = await fetchJson('/api/v1/groups', {
+      headers: { Cookie: `token=${tokenGM1}` },
+    });
+    assert(listM1Res.status === 200, 'List groups as member returns HTTP 200');
+    assert(listM1Res.data?.groups?.some((g) => g.id === groupId && g.role === 'MEMBER'), 'Member lists group with role MEMBER');
+
+    const listNonMemberRes = await fetchJson('/api/v1/groups', {
+      headers: { Cookie: `token=${tokenGNonMember}` },
+    });
+    assert(!listNonMemberRes.data?.groups?.some((g) => g.id === groupId), 'Non-member does not list the group');
+
+    // 14.3 Group details: GET /api/v1/groups/:groupId
+    const detailsMemberRes = await fetchJson(`/api/v1/groups/${groupId}`, {
+      headers: { Cookie: `token=${tokenGM1}` },
+    });
+    assert(detailsMemberRes.status === 200, 'Member retrieves group details (HTTP 200)');
+    assert(detailsMemberRes.data?.group?.members?.length === 3, 'Group details returns all 3 members');
+
+    // Negative: Non-member gets concealed 404 NOT_FOUND
+    const detailsNonMemberRes = await fetchJson(`/api/v1/groups/${groupId}`, {
+      headers: { Cookie: `token=${tokenGNonMember}` },
+    });
+    assert(detailsNonMemberRes.status === 404, 'Non-member accessing group details returns concealed HTTP 404');
+    assert(detailsNonMemberRes.data?.error?.code === 'NOT_FOUND', 'Non-member access returns ERROR_CODES.NOT_FOUND');
+
+    // 14.4 Member addition: POST /api/v1/groups/:groupId/members
+    // Negative 1: Non-admin adding member returns 403
+    const nonAdminAddRes = await fetchJson(`/api/v1/groups/${groupId}/members`, {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGM1}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: userGAdmin2.id }),
+    });
+    assert(nonAdminAddRes.status === 403, 'Non-admin adding member returns HTTP 403 FORBIDDEN');
+
+    // Negative 2: Duplicate member returns 409
+    const dupAddRes = await fetchJson(`/api/v1/groups/${groupId}/members`, {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: userGM1.id }),
+    });
+    assert(dupAddRes.status === 409, 'Adding existing member returns HTTP 409 CONFLICT');
+    assert(dupAddRes.data?.error?.code === 'CONFLICT', 'Duplicate member returns ERROR_CODES.CONFLICT');
+
+    // Negative 3: Unknown user returns 404
+    const unknownUserAddRes = await fetchJson(`/api/v1/groups/${groupId}/members`, {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: crypto.randomUUID() }),
+    });
+    assert(unknownUserAddRes.status === 404, 'Adding unknown user returns HTTP 404 NOT_FOUND');
+
+    // Positive: Admin adds userGAdmin2 as member
+    const addAdmin2Res = await fetchJson(`/api/v1/groups/${groupId}/members`, {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ userId: userGAdmin2.id }),
+    });
+    assert(addAdmin2Res.status === 201, 'Admin adding member returns HTTP 201');
+
+    // 14.5 Role promotion and last-admin invariant
+    // Promote userGAdmin2 to ADMIN
+    const promoteRes = await fetchJson(`/api/v1/groups/${groupId}/members/${userGAdmin2.id}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ role: 'ADMIN' }),
+    });
+    assert(promoteRes.status === 200, 'Admin promoting member to ADMIN returns HTTP 200');
+    assert(promoteRes.data?.member?.role === 'ADMIN', 'Updated role returned as ADMIN');
+
+    // Negative: Non-admin trying to change role returns 403
+    const nonAdminRoleRes = await fetchJson(`/api/v1/groups/${groupId}/members/${userGM1.id}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: `token=${tokenGM1}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ role: 'ADMIN' }),
+    });
+    assert(nonAdminRoleRes.status === 403, 'Non-admin updating role returns HTTP 403');
+
+    // 14.6 Concurrent Last-Admin Demotion Test (Locking Verification)
+    // Group currently has 2 admins: userGAdmin and userGAdmin2.
+    // Concurrently issue self-demotions. Exactly one must succeed (200), exactly one must fail (409 CONFLICT).
+    const [demote1, demote2] = await Promise.all([
+      fetchJson(`/api/v1/groups/${groupId}/members/${userGAdmin.id}`, {
+        method: 'PATCH',
+        headers: {
+          Cookie: `token=${tokenGAdmin}`,
+          Origin: 'http://localhost:5173',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ role: 'MEMBER' }),
+      }),
+      fetchJson(`/api/v1/groups/${groupId}/members/${userGAdmin2.id}`, {
+        method: 'PATCH',
+        headers: {
+          Cookie: `token=${tokenGAdmin2}`,
+          Origin: 'http://localhost:5173',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ role: 'MEMBER' }),
+      }),
+    ]);
+    const demoteStatuses = [demote1.status, demote2.status].sort();
+    assert(demoteStatuses[0] === 200 && demoteStatuses[1] === 409, 'Concurrent admin demotions: exactly one 200 and one 409 CONFLICT');
+    const { rows: [{ count: remainingAdmins }] } = await pool.query(
+      "SELECT count(*)::int as count FROM group_members WHERE group_id = $1 AND role = 'ADMIN'",
+      [groupId]
+    );
+    assert(remainingAdmins === 1, 'Transactional locking ensures exactly 1 ADMIN remains after concurrent demotion attempt');
+
+    // Find which admin remains
+    const { rows: [survivingAdmin] } = await pool.query(
+      "SELECT user_id FROM group_members WHERE group_id = $1 AND role = 'ADMIN'",
+      [groupId]
+    );
+    const survivingToken = survivingAdmin.user_id === userGAdmin.id ? tokenGAdmin : tokenGAdmin2;
+
+    // Negative: Sole remaining admin demoting themselves returns 409 CONFLICT
+    const soleDemoteRes = await fetchJson(`/api/v1/groups/${groupId}/members/${survivingAdmin.user_id}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: `token=${survivingToken}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ role: 'MEMBER' }),
+    });
+    assert(soleDemoteRes.status === 409, 'Sole admin demoting themselves returns HTTP 409 CONFLICT');
+    assert(soleDemoteRes.data?.error?.code === 'CONFLICT', 'Demoting sole admin returns ERROR_CODES.CONFLICT');
+
+    // 14.7 Member Removal and Self-Leave
+    // Self-leave: userGM2 leaves group
+    const selfLeaveRes = await fetchJson(`/api/v1/groups/${groupId}/members/${userGM2.id}`, {
+      method: 'DELETE',
+      headers: {
+        Cookie: `token=${tokenGM2}`,
+        Origin: 'http://localhost:5173',
+      },
+    });
+    assert(selfLeaveRes.status === 204, 'Member self-leave returns HTTP 204 No Content');
+    const { rows: m2Rows } = await pool.query(
+      'SELECT * FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [groupId, userGM2.id]
+    );
+    assert(m2Rows.length === 0, 'Self-leaving member row deleted from group_members');
+
+    // Negative: Non-admin trying to remove another member returns 403
+    const nonAdminRemoveAdminRes = await fetchJson(`/api/v1/groups/${groupId}/members/${survivingAdmin.user_id}`, {
+      method: 'DELETE',
+      headers: {
+        Cookie: `token=${tokenGM1}`,
+        Origin: 'http://localhost:5173',
+      },
+    });
+    assert(nonAdminRemoveAdminRes.status === 403, 'Non-admin removing another member returns HTTP 403');
+
+    // Admin removes M1
+    const adminRemoveM1Res = await fetchJson(`/api/v1/groups/${groupId}/members/${userGM1.id}`, {
+      method: 'DELETE',
+      headers: {
+        Cookie: `token=${survivingToken}`,
+        Origin: 'http://localhost:5173',
+      },
+    });
+    assert(adminRemoveM1Res.status === 204, 'Admin removing member returns HTTP 204 No Content');
+
+    // Negative: Sole admin attempting self-leave returns 409 CONFLICT
+    const soleLeaveRes = await fetchJson(`/api/v1/groups/${groupId}/members/${survivingAdmin.user_id}`, {
+      method: 'DELETE',
+      headers: {
+        Cookie: `token=${survivingToken}`,
+        Origin: 'http://localhost:5173',
+      },
+    });
+    assert(soleLeaveRes.status === 409, 'Sole admin self-leave rejected with HTTP 409 CONFLICT');
+    assert(soleLeaveRes.data?.error?.code === 'CONFLICT', 'Sole admin leave returns ERROR_CODES.CONFLICT');
+
+    // 14.8 Concurrent Capacity Test (Locking Verification)
+    // Setup a 99-member group
+    const { rows: [capacityGroup] } = await pool.query(
+      `INSERT INTO groups (name, created_by)
+       VALUES ('Capacity Group', $1)
+       RETURNING id;`,
+      [userGAdmin.id]
+    );
+    await pool.query(
+      `INSERT INTO group_members (group_id, user_id, role)
+       VALUES ($1, $2, 'ADMIN');`,
+      [capacityGroup.id, userGAdmin.id]
+    );
+
+    // Insert 98 dummy users in batch into users and group_members
+    const dummyPhonePrefix = '+19999119'; // 98 numbers
+    const dummyUserValues = [];
+    const dummyMemberValues = [];
+    for (let i = 1; i <= 98; i++) {
+      const pad = String(i).padStart(3, '0');
+      const num = `${dummyPhonePrefix}${pad}`;
+      const uid = crypto.randomUUID();
+      dummyUserValues.push(`('${uid}', 'Dummy ${pad}', '${num}', '${pwHashGroup}')`);
+      dummyMemberValues.push(`('${capacityGroup.id}', '${uid}', 'MEMBER')`);
+    }
+    await pool.query(
+      `INSERT INTO users (id, name, number, password_hash) VALUES ${dummyUserValues.join(', ')};`
+    );
+    await pool.query(
+      `INSERT INTO group_members (group_id, user_id, role) VALUES ${dummyMemberValues.join(', ')};`
+    );
+
+    const { rows: [{ count: capCountBefore }] } = await pool.query(
+      'SELECT count(*)::int as count FROM group_members WHERE group_id = $1',
+      [capacityGroup.id]
+    );
+    assert(capCountBefore === 99, 'Pre-seeded capacity test group has exactly 99 members');
+
+    // Create User 100 and User 101
+    const { rows: [user100] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('User One Hundred', '+19999110100', $1)
+       RETURNING id;`,
+      [pwHashGroup]
+    );
+    const { rows: [user101] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('User One Hundred One', '+19999110101', $1)
+       RETURNING id;`,
+      [pwHashGroup]
+    );
+
+    // Simultaneously issue two add-member requests
+    const [add100, add101] = await Promise.all([
+      fetchJson(`/api/v1/groups/${capacityGroup.id}/members`, {
+        method: 'POST',
+        headers: {
+          Cookie: `token=${tokenGAdmin}`,
+          Origin: 'http://localhost:5173',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ userId: user100.id }),
+      }),
+      fetchJson(`/api/v1/groups/${capacityGroup.id}/members`, {
+        method: 'POST',
+        headers: {
+          Cookie: `token=${tokenGAdmin}`,
+          Origin: 'http://localhost:5173',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ userId: user101.id }),
+      }),
+    ]);
+    const addStatuses = [add100.status, add101.status].sort();
+    assert(addStatuses[0] === 201 && addStatuses[1] === 400, 'Concurrent capacity additions: exactly one 201 Created and one 400 VALIDATION_ERROR');
+    const { rows: [{ count: capCountAfter }] } = await pool.query(
+      'SELECT count(*)::int as count FROM group_members WHERE group_id = $1',
+      [capacityGroup.id]
+    );
+    assert(capCountAfter === 100, 'Transactional locking ensures group size never exceeds GROUP_MAX_MEMBERS (100)');
+
+    // 14.9 Deletion Cascade Verification
+    // Create Cascade Group
+    const { rows: [cascadeGroup] } = await pool.query(
+      `INSERT INTO groups (name, created_by)
+       VALUES ('Cascade Group', $1)
+       RETURNING id;`,
+      [userGAdmin.id]
+    );
+    await pool.query(
+      `INSERT INTO group_members (group_id, user_id, role)
+       VALUES ($1, $2, 'ADMIN');`,
+      [cascadeGroup.id, userGAdmin.id]
+    );
+    const cascadeMsgId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO group_messages (id, group_id, sender_id, content)
+       VALUES ($1, $2, $3, 'Cascade test message');`,
+      [cascadeMsgId, cascadeGroup.id, userGAdmin.id]
+    );
+
+    // Verify rows exist before deletion
+    const { rows: preGroup } = await pool.query('SELECT id FROM groups WHERE id = $1', [cascadeGroup.id]);
+    const { rows: preMembers } = await pool.query('SELECT * FROM group_members WHERE group_id = $1', [cascadeGroup.id]);
+    const { rows: preMessages } = await pool.query('SELECT id FROM group_messages WHERE id = $1', [cascadeMsgId]);
+    assert(preGroup.length === 1 && preMembers.length === 1 && preMessages.length === 1, 'Cascade test group, member, and message exist prior to deletion');
+
+    // Admin calls DELETE /api/v1/groups/:groupId
+    const deleteGroupRes = await fetchJson(`/api/v1/groups/${cascadeGroup.id}`, {
+      method: 'DELETE',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+      },
+    });
+    assert(deleteGroupRes.status === 204, 'Admin group deletion returns HTTP 204 No Content');
+
+    // Verify cascade deletion across all 3 tables
+    const { rows: postGroup } = await pool.query('SELECT id FROM groups WHERE id = $1', [cascadeGroup.id]);
+    const { rows: postMembers } = await pool.query('SELECT * FROM group_members WHERE group_id = $1', [cascadeGroup.id]);
+    const { rows: postMessages } = await pool.query('SELECT id FROM group_messages WHERE id = $1', [cascadeMsgId]);
+    assert(postGroup.length === 0, 'Group row deleted');
+    assert(postMembers.length === 0, 'Group members cascaded and deleted (0 rows)');
+    assert(postMessages.length === 0, 'Group messages cascaded and deleted (0 rows)');
+
+    // 14.10 CSRF and Rate Limiting
+    // Negative CSRF: Mutating request without Origin header returns 403
+    const noOriginRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'No Origin Group' }),
+    });
+    assert(noOriginRes.status === 403, 'Mutating request without Origin header rejected with HTTP 403 FORBIDDEN');
+
+    // Rate Limiting headers verification
+    const rateHeadersRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        Cookie: `token=${tokenGAdmin}`,
+        Origin: 'http://localhost:5173',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'Header Check Group' }),
+    });
+    assert(rateHeadersRes.headers.get('x-ratelimit-limit') !== null, 'Rate limit header X-RateLimit-Limit present on group mutation');
+    assert(rateHeadersRes.headers.get('x-ratelimit-remaining') !== null, 'Rate limit header X-RateLimit-Remaining present on group mutation');
+
+    // Clean up test groups and users
+    await pool.query("DELETE FROM groups WHERE name LIKE 'Smoke Group%' OR name LIKE 'Capacity Group%' OR name LIKE 'Cascade Group%' OR name LIKE 'Header Check Group%'");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999911%'");
+    const groupRateKeys = await redis.keys('relay:ratelimit:mutation:*');
+    if (groupRateKeys.length > 0) await redis.del(...groupRateKeys);
+    console.log('[smoke] Cleaned up Section 14 test users, groups, and rate keys');
+
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;
   } catch (err) {
