@@ -46,4 +46,14 @@ export const usersService = {
       },
     };
   },
+
+  /**
+   * Get a user by UUID.
+   *
+   * @param {string} id - User UUID
+   * @returns {Promise<Object|null>}
+   */
+  async getById(id) {
+    return usersRepository.findById(id);
+  },
 };

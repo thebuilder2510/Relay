@@ -549,6 +549,307 @@ async function runSmokeTests() {
     ]);
     console.log('[smoke] Cleaned up TASK-006 test users');
 
+    // ---------------------------------------------------------
+    // 10. Direct Message History and Cursor Pagination (TASK-007)
+    // ---------------------------------------------------------
+    console.log('[smoke] Running TASK-007 Direct Message History checks...');
+
+    // Create 3 test users in PostgreSQL for messaging tests
+    const msgPhoneA = '+14155557001';
+    const msgPhoneB = '+14155557002';
+    const msgPhoneC = '+14155557003';
+    // Ensure clean state for test users
+    await pool.query('DELETE FROM users WHERE number IN ($1, $2, $3)', [
+      msgPhoneA,
+      msgPhoneB,
+      msgPhoneC,
+    ]);
+
+    const dummyPasswordHash = await hashPassword('MessageTestPassword123');
+
+    const userAInsert = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Alice Smoke A', $1, $2)
+       RETURNING id, name, number`,
+      [msgPhoneA, dummyPasswordHash]
+    );
+    const userA = userAInsert.rows[0];
+
+    const userBInsert = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Bob Smoke B', $1, $2)
+       RETURNING id, name, number`,
+      [msgPhoneB, dummyPasswordHash]
+    );
+    const userB = userBInsert.rows[0];
+
+    const userCInsert = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Charlie Smoke C', $1, $2)
+       RETURNING id, name, number`,
+      [msgPhoneC, dummyPasswordHash]
+    );
+    const userC = userCInsert.rows[0];
+
+    const tokenA = signToken(userA.id);
+    const tokenC = signToken(userC.id);
+
+    // Negative 1: Missing authentication returns 401 UNAUTHENTICATED
+    const unauthRes = await fetchJson(`/api/v1/messages?userId=${userB.id}`);
+    assert(unauthRes.status === 401, 'GET /api/v1/messages unauthenticated returns HTTP 401');
+
+    // Negative 2: Missing userId returns 400 VALIDATION_ERROR
+    const missingUserIdRes = await fetchJson('/api/v1/messages', {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(missingUserIdRes.status === 400, 'GET /api/v1/messages without userId returns HTTP 400 VALIDATION_ERROR');
+
+    // Negative 3: Invalid userId UUID returns 400 VALIDATION_ERROR
+    const invalidUuidRes = await fetchJson('/api/v1/messages?userId=not-a-uuid', {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(invalidUuidRes.status === 400, 'GET /api/v1/messages with non-UUID userId returns HTTP 400 VALIDATION_ERROR');
+
+    // Negative 4: Non-existent target user returns 404 NOT_FOUND
+    const nonExistentUserId = '00000000-0000-0000-0000-000000000000';
+    const notFoundRes = await fetchJson(`/api/v1/messages?userId=${nonExistentUserId}`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(notFoundRes.status === 404, 'GET /api/v1/messages for non-existent target returns HTTP 404 NOT_FOUND');
+
+    // Negative 5: Self-chat (userId === caller.id) returns 400 VALIDATION_ERROR
+    const selfChatRes = await fetchJson(`/api/v1/messages?userId=${userA.id}`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(selfChatRes.status === 400, 'GET /api/v1/messages for self-chat returns HTTP 400 VALIDATION_ERROR');
+
+    // Negative 6: Limit bounds (limit=0 and limit=101) return 400 VALIDATION_ERROR
+    const zeroLimitMsgRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=0`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(zeroLimitMsgRes.status === 400, 'GET /api/v1/messages?limit=0 returns HTTP 400 VALIDATION_ERROR');
+
+    const overLimitMsgRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=101`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(overLimitMsgRes.status === 400, 'GET /api/v1/messages?limit=101 returns HTTP 400 VALIDATION_ERROR');
+
+    // Negative 7: Malformed cursor returns 400 VALIDATION_ERROR
+    const malformedBeforeRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&before=malformed-cursor!`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(malformedBeforeRes.status === 400, 'GET /api/v1/messages with malformed before cursor returns HTTP 400 VALIDATION_ERROR');
+
+    // Positive 1: Empty conversation returns 200 with empty array and null nextBefore
+    const emptyHistoryRes = await fetchJson(`/api/v1/messages?userId=${userB.id}`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(emptyHistoryRes.status === 200, 'Empty conversation history returns HTTP 200');
+    assert(Array.isArray(emptyHistoryRes.data.messages) && emptyHistoryRes.data.messages.length === 0, 'Empty conversation messages array is []');
+    assert(emptyHistoryRes.data.page.hasMore === false, 'Empty conversation hasMore is false');
+    assert(emptyHistoryRes.data.page.nextBefore === null, 'Empty conversation nextBefore is null');
+
+    // Seed 5 bidirectional messages between A and B with microsecond timestamps
+    const msg1Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Msg 1 from A to B', '2026-11-04 10:00:00.100001+00')
+       RETURNING id, content, created_at`,
+      [userA.id, userB.id]
+    );
+    const msg1 = msg1Res.rows[0];
+
+    const msg2Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Msg 2 from B to A', '2026-11-04 10:00:00.200002+00')
+       RETURNING id, content, created_at`,
+      [userB.id, userA.id]
+    );
+    const msg2 = msg2Res.rows[0];
+
+    const msg3Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Msg 3 from A to B', '2026-11-04 10:00:00.300003+00')
+       RETURNING id, content, created_at`,
+      [userA.id, userB.id]
+    );
+    const msg3 = msg3Res.rows[0];
+
+    const msg4Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Msg 4 from B to A', '2026-11-04 10:00:00.400004+00')
+       RETURNING id, content, created_at`,
+      [userB.id, userA.id]
+    );
+    const msg4 = msg4Res.rows[0];
+
+    const msg5Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Msg 5 from A to B', '2026-11-04 10:00:00.500005+00')
+       RETURNING id, content, created_at`,
+      [userA.id, userB.id]
+    );
+    const msg5 = msg5Res.rows[0];
+
+    // Seed 1 message between C and A (for participant isolation test)
+    const msg6Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Msg 6 from C to A', '2026-11-04 10:00:00.600006+00')
+       RETURNING id, content, created_at`,
+      [userC.id, userA.id]
+    );
+    const msg6 = msg6Res.rows[0];
+
+    // Positive 2: Full history retrieval with bidirectional inclusion and ascending order
+    const fullHistoryRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=50`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(fullHistoryRes.status === 200, 'GET full history between A and B returns HTTP 200');
+    assert(fullHistoryRes.data.messages.length === 5, 'Full history returns exactly 5 messages between A and B');
+    assert(fullHistoryRes.data.page.hasMore === false, 'Full history hasMore is false');
+    assert(fullHistoryRes.data.page.nextBefore === null, 'Full history nextBefore is null');
+
+    // Verify chronological ascending ordering: Msg 1 -> Msg 2 -> Msg 3 -> Msg 4 -> Msg 5
+    assert(fullHistoryRes.data.messages[0].id === msg1.id, 'Message 0 is Msg 1 (oldest)');
+    assert(fullHistoryRes.data.messages[1].id === msg2.id, 'Message 1 is Msg 2');
+    assert(fullHistoryRes.data.messages[2].id === msg3.id, 'Message 2 is Msg 3');
+    assert(fullHistoryRes.data.messages[3].id === msg4.id, 'Message 3 is Msg 4');
+    assert(fullHistoryRes.data.messages[4].id === msg5.id, 'Message 4 is Msg 5 (newest)');
+
+    // Verify DTO fields
+    for (const m of fullHistoryRes.data.messages) {
+      assert(typeof m.id === 'string' && m.id.length > 0, 'Message DTO has id');
+      assert(typeof m.senderId === 'string' && m.senderId.length > 0, 'Message DTO has senderId');
+      assert(typeof m.receiverId === 'string' && m.receiverId.length > 0, 'Message DTO has receiverId');
+      assert(typeof m.content === 'string' && m.content.length > 0, 'Message DTO has content');
+      assert(typeof m.createdAt === 'string' && m.createdAt.length > 0, 'Message DTO has createdAt ISO string');
+      assert(m.deliveredAt === null || typeof m.deliveredAt === 'string', 'Message DTO has deliveredAt');
+      assert(m.readAt === null || typeof m.readAt === 'string', 'Message DTO has readAt');
+    }
+
+    // Positive 3: Keyset pagination traversal (Page 1 -> Page 2 -> Page 3)
+    // Page 1: limit=2. Should return newest 2 messages (Msg 4 and Msg 5), ordered [Msg 4, Msg 5]
+    const page1MsgRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=2`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(page1MsgRes.status === 200, 'Messages Page 1 returns HTTP 200');
+    assert(page1MsgRes.data.messages.length === 2, 'Page 1 returns 2 messages');
+    assert(page1MsgRes.data.page.hasMore === true, 'Page 1 hasMore is true');
+    assert(typeof page1MsgRes.data.page.nextBefore === 'string', 'Page 1 nextBefore cursor exists');
+    assert(page1MsgRes.data.messages[0].id === msg4.id, 'Page 1 first message is Msg 4');
+    assert(page1MsgRes.data.messages[1].id === msg5.id, 'Page 1 second message is Msg 5');
+
+    // Verify nextBefore decodes to Msg 4 (oldest message in returned page)
+    const decodedBeforeP1 = decodeCursor(page1MsgRes.data.page.nextBefore);
+    assert(decodedBeforeP1.id === msg4.id, 'Page 1 nextBefore references Msg 4 id');
+    assert(decodedBeforeP1.createdAt.includes('10:00:00.400004'), 'Page 1 nextBefore preserves exact microsecond timestamp of Msg 4');
+
+    // Page 2: limit=2 with before=nextBefore from Page 1. Should return Msg 2 and Msg 3, ordered [Msg 2, Msg 3]
+    const page2MsgRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=2&before=${page1MsgRes.data.page.nextBefore}`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(page2MsgRes.status === 200, 'Messages Page 2 returns HTTP 200');
+    assert(page2MsgRes.data.messages.length === 2, 'Page 2 returns 2 messages');
+    assert(page2MsgRes.data.page.hasMore === true, 'Page 2 hasMore is true');
+    assert(typeof page2MsgRes.data.page.nextBefore === 'string', 'Page 2 nextBefore cursor exists');
+    assert(page2MsgRes.data.messages[0].id === msg2.id, 'Page 2 first message is Msg 2');
+    assert(page2MsgRes.data.messages[1].id === msg3.id, 'Page 2 second message is Msg 3');
+
+    // Verify nextBefore decodes to Msg 2 (oldest message in Page 2)
+    const decodedBeforeP2 = decodeCursor(page2MsgRes.data.page.nextBefore);
+    assert(decodedBeforeP2.id === msg2.id, 'Page 2 nextBefore references Msg 2 id');
+    assert(decodedBeforeP2.createdAt.includes('10:00:00.200002'), 'Page 2 nextBefore preserves exact microsecond timestamp of Msg 2');
+
+    // Page 3: limit=2 with before=nextBefore from Page 2. Should return remaining oldest message (Msg 1)
+    const page3MsgRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=2&before=${page2MsgRes.data.page.nextBefore}`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(page3MsgRes.status === 200, 'Messages Page 3 returns HTTP 200');
+    assert(page3MsgRes.data.messages.length === 1, 'Page 3 returns remaining 1 message (Msg 1)');
+    assert(page3MsgRes.data.page.hasMore === false, 'Page 3 hasMore is false');
+    assert(page3MsgRes.data.page.nextBefore === null, 'Page 3 nextBefore is null');
+    assert(page3MsgRes.data.messages[0].id === msg1.id, 'Page 3 returns Msg 1');
+
+    // Positive 4: Microsecond timestamp ties with distinct message UUIDs
+    const tieTimestamp = '2026-11-04 11:30:00.777777+00';
+    const tie1Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Tie Message 1', $3)
+       RETURNING id, content, created_at`,
+      [userA.id, userB.id, tieTimestamp]
+    );
+    const tieMsg1 = tie1Res.rows[0];
+
+    const tie2Res = await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, created_at)
+       VALUES (gen_random_uuid(), $1, $2, 'Tie Message 2', $3)
+       RETURNING id, content, created_at`,
+      [userB.id, userA.id, tieTimestamp]
+    );
+    const tieMsg2 = tie2Res.rows[0];
+
+    // Query with limit=1 to split the tie messages across pages
+    const tiePage1Res = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=1`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(tiePage1Res.status === 200, 'Tie test Page 1 returns HTTP 200');
+    assert(tiePage1Res.data.messages.length === 1, 'Tie test Page 1 returns 1 message');
+    assert(tiePage1Res.data.page.hasMore === true, 'Tie test Page 1 hasMore is true');
+    assert(typeof tiePage1Res.data.page.nextBefore === 'string', 'Tie test Page 1 nextBefore exists');
+
+    const tiePage1Msg = tiePage1Res.data.messages[0];
+
+    const tiePage2Res = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=1&before=${tiePage1Res.data.page.nextBefore}`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(tiePage2Res.status === 200, 'Tie test Page 2 returns HTTP 200');
+    assert(tiePage2Res.data.messages.length === 1, 'Tie test Page 2 returns 1 message');
+    const tiePage2Msg = tiePage2Res.data.messages[0];
+
+    // Confirm that the two tie messages are returned sequentially and without duplicate or missing
+    const tieReturnedIds = new Set([tiePage1Msg.id, tiePage2Msg.id]);
+    assert(tieReturnedIds.has(tieMsg1.id), 'Tie test returned tieMsg1');
+    assert(tieReturnedIds.has(tieMsg2.id), 'Tie test returned tieMsg2');
+    assert(tiePage1Msg.id !== tiePage2Msg.id, 'Tie test pages returned distinct messages despite identical microsecond timestamps');
+
+    // Positive 5: Participant Isolation
+    // User C requesting userId=A receives only C↔A messages and never A↔B messages
+    const isolationCtoARes = await fetchJson(`/api/v1/messages?userId=${userA.id}`, {
+      headers: { Cookie: `token=${tokenC}` },
+    });
+    assert(isolationCtoARes.status === 200, 'User C querying history with User A returns HTTP 200');
+    assert(isolationCtoARes.data.messages.length === 1, 'User C receives exactly 1 message (C↔A)');
+    assert(isolationCtoARes.data.messages[0].id === msg6.id, 'User C receives only msg6');
+
+    // Ensure none of A↔B messages leaked to User C
+    for (const m of isolationCtoARes.data.messages) {
+      assert(m.id !== msg1.id && m.id !== msg2.id && m.id !== msg3.id && m.id !== msg4.id && m.id !== msg5.id, 'User C never sees A<->B messages');
+    }
+
+    // User C requesting userId=B receives empty array
+    const isolationCtoBRes = await fetchJson(`/api/v1/messages?userId=${userB.id}`, {
+      headers: { Cookie: `token=${tokenC}` },
+    });
+    assert(isolationCtoBRes.status === 200, 'User C querying history with User B returns HTTP 200');
+    assert(isolationCtoBRes.data.messages.length === 0, 'User C conversation with User B is empty');
+
+    // User A requesting userId=B never sees msg6 (C↔A)
+    const isolationAtoBRes = await fetchJson(`/api/v1/messages?userId=${userB.id}&limit=50`, {
+      headers: { Cookie: `token=${tokenA}` },
+    });
+    assert(isolationAtoBRes.status === 200, 'User A querying history with User B returns HTTP 200');
+    assert(!isolationAtoBRes.data.messages.some((m) => m.id === msg6.id), 'User A conversation with User B never includes C<->A messages');
+
+    // Cleanup all created test messages and test users for TASK-007
+    await pool.query(
+      'DELETE FROM messages WHERE sender_id IN ($1, $2, $3) OR receiver_id IN ($1, $2, $3)',
+      [userA.id, userB.id, userC.id]
+    );
+    await pool.query(
+      'DELETE FROM users WHERE number IN ($1, $2, $3)',
+      [msgPhoneA, msgPhoneB, msgPhoneC]
+    );
+    console.log('[smoke] Cleaned up TASK-007 test messages and test users');
+
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;
   } catch (err) {

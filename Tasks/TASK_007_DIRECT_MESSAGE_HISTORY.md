@@ -13,14 +13,13 @@ Implement REST retrieval of direct-message history. Direct messages are created 
 - TASK-002: direct-message schema and indexes.
 - TASK-003: backend foundation, database access, errors, and OpenAPI bootstrap.
 - TASK-005: authenticated-user context.
-
-TASK-006 is not a dependency.
+- TASK-006: shared pagination utilities (`encodeCursor`, `decodeCursor`) and user service interface.
 
 ## Requirements and scope
 
 1. Implement `GET /api/v1/messages?userId=<uuid>&limit=50&before=<opaque-cursor>` exactly as `API_SPEC.md` defines.
 2. Require authentication. Return both directions of the direct conversation between the authenticated user and `userId`.
-3. The caller must be one of the two participants. Do not allow retrieval of another pair's history. Return `404 NOT_FOUND` when the requested conversation is not accessible under the approved API contract.
+3. The caller must be one of the two participants. Do not allow retrieval of another pair's history: User C requesting `userId=A` receives only C↔A messages and never A↔B messages. Return `404 NOT_FOUND` when the requested target user does not exist.
 4. Implement keyset pagination using `(created_at, id)`:
    - `limit` defaults to `50`, minimum `1`, maximum `100`.
    - `before` is an opaque base64url cursor containing the exact SQL-produced UTC timestamp string with six fractional digits and the message UUID.

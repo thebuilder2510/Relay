@@ -48,4 +48,20 @@ export const usersRepository = {
     const { rows } = await pool.query(query, values);
     return rows;
   },
+
+  /**
+   * Find a user by UUID.
+   *
+   * @param {string} id - User UUID
+   * @returns {Promise<Object|null>}
+   */
+  async findById(id) {
+    const query = `
+      SELECT id, name, created_at, updated_at
+      FROM users
+      WHERE id = $1;
+    `;
+    const { rows } = await pool.query(query, [id]);
+    return rows[0] || null;
+  },
 };

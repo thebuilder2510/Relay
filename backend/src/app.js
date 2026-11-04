@@ -14,6 +14,7 @@ import { createRateLimiter } from './core/middleware/rateLimiter.js';
 import { authenticate } from './core/middleware/authenticate.js';
 import { authRouter } from './modules/auth/routes.js';
 import { usersRouter } from './modules/users/routes.js';
+import { messagesRouter } from './modules/messages/routes.js';
 import { AppError } from './core/errors/appError.js';
 import { ERROR_CODES } from './core/errors/errorCodes.js';
 
@@ -334,6 +335,76 @@ const openApiSpec = {
         },
       },
     },
+    '/messages': {
+      get: {
+        tags: ['Messages'],
+        summary: 'List direct message history',
+        description: 'Returns keyset-paginated direct message history between authenticated user and target user in ascending chronological order.',
+        parameters: [
+          {
+            name: 'userId',
+            in: 'query',
+            required: true,
+            description: 'Target participant UUID',
+            schema: { type: 'string', format: 'uuid' },
+          },
+          {
+            name: 'limit',
+            in: 'query',
+            description: 'Number of messages to return (1–100, default 50)',
+            schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+          },
+          {
+            name: 'before',
+            in: 'query',
+            description: 'Opaque keyset pagination cursor for retrieving older messages',
+            schema: { type: 'string' },
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Paginated message history',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    messages: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string', format: 'uuid' },
+                          senderId: { type: 'string', format: 'uuid' },
+                          receiverId: { type: 'string', format: 'uuid' },
+                          content: { type: 'string' },
+                          createdAt: { type: 'string', format: 'date-time' },
+                          deliveredAt: { type: 'string', format: 'date-time', nullable: true },
+                          readAt: { type: 'string', format: 'date-time', nullable: true },
+                        },
+                      },
+                    },
+                    page: {
+                      type: 'object',
+                      properties: {
+                        limit: { type: 'integer' },
+                        hasMore: { type: 'boolean' },
+                        nextBefore: { type: 'string', nullable: true },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Validation error (invalid userId UUID, limit outside 1-100, malformed cursor, or self-chat)' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '404': { description: 'Target user not found' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
   },
 };
 
@@ -345,6 +416,7 @@ app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
 app.use('/api/v1/auth', authRouter);
 app.use('/api/v1/users', usersRouter);
+app.use('/api/v1/messages', messagesRouter);
 
 // -------------------------------------------------------------
 // Test-Only Routes (Mounted STRICTLY under NODE_ENV === 'test')
