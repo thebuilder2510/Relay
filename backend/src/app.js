@@ -11,6 +11,7 @@ import { checkHealth as checkRedisHealth } from './config/redis.js';
 import { errorHandler } from './core/middleware/errorHandler.js';
 import { validateOrigin } from './core/middleware/csrf.js';
 import { createRateLimiter } from './core/middleware/rateLimiter.js';
+import { authenticate } from './core/middleware/authenticate.js';
 import { AppError } from './core/errors/appError.js';
 import { ERROR_CODES } from './core/errors/errorCodes.js';
 
@@ -134,6 +135,11 @@ if (env.NODE_ENV === 'test') {
 
   app.get('/api/v1/test/rate-limit', testLimiter, (req, res) => {
     res.status(200).json({ status: 'ok' });
+  });
+
+  // Test route to verify HTTP authentication middleware
+  app.get('/api/v1/test/auth-protected', authenticate, (req, res) => {
+    res.status(200).json({ status: 'ok', user: req.user, tokenExp: req.tokenExp });
   });
 }
 

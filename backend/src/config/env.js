@@ -39,6 +39,10 @@ const envSchema = z.object({
   PRESENCE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(25000),
   PRESENCE_LEASE_TTL_SECONDS: z.coerce.number().int().positive().default(75),
   PRESENCE_SWEEP_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
+  // Approved Relay V1 Argon2id parameters
+  ARGON2_MEMORY_KB: z.coerce.number().int().positive().default(19456),
+  ARGON2_TIME_COST: z.coerce.number().int().positive().default(2),
+  ARGON2_PARALLELISM: z.coerce.number().int().positive().default(1),
 });
 
 const parsed = envSchema.safeParse(process.env);
