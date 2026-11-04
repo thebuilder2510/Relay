@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "migrate": "npm run --prefix backend migrate"
+    "start": "npm run --prefix backend start",
+    "migrate": "npm run --prefix backend migrate",
+    "smoke": "npm run --prefix backend smoke"
   }
 }
