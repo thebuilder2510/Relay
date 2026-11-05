@@ -18,6 +18,11 @@ import {
   formatWsStopTyping,
   formatWsGroupTyping,
   formatWsGroupStopTyping,
+  receiptPubSubPayloadSchema,
+  formatPubSubDeliveredMessages,
+  formatPubSubReadMessages,
+  formatWsDeliveredMessages,
+  formatWsReadMessages,
 } from './validator.js';
 
 export const CHANNEL_MESSAGES = 'relay:pubsub:messages';
@@ -143,6 +148,36 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
 
       for (const recipientUserId of recipientUserIds) {
         const recipientSockets = connectionManager.getUserConnections(recipientUserId);
+        for (const ws of recipientSockets) {
+          sendWsSafe(ws, frame);
+        }
+      }
+    } else if (envelope.event === 'delivered_messages') {
+      const payloadResult = receiptPubSubPayloadSchema.safeParse(envelope.payload);
+      if (!payloadResult.success) {
+        logger.warn({ issues: payloadResult.error.issues }, 'Invalid delivered_messages payload received; dropping');
+        return;
+      }
+
+      const { recipientUserId, messageIds } = payloadResult.data;
+      const recipientSockets = connectionManager.getUserConnections(recipientUserId);
+      if (recipientSockets.length > 0) {
+        const frame = formatWsDeliveredMessages({ messageIds });
+        for (const ws of recipientSockets) {
+          sendWsSafe(ws, frame);
+        }
+      }
+    } else if (envelope.event === 'read_messages') {
+      const payloadResult = receiptPubSubPayloadSchema.safeParse(envelope.payload);
+      if (!payloadResult.success) {
+        logger.warn({ issues: payloadResult.error.issues }, 'Invalid read_messages payload received; dropping');
+        return;
+      }
+
+      const { recipientUserId, messageIds } = payloadResult.data;
+      const recipientSockets = connectionManager.getUserConnections(recipientUserId);
+      if (recipientSockets.length > 0) {
+        const frame = formatWsReadMessages({ messageIds });
         for (const ws of recipientSockets) {
           sendWsSafe(ws, frame);
         }
@@ -543,6 +578,54 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
         logger.debug({ groupId }, 'Published membership.invalidated to Redis Pub/Sub');
       } catch (err) {
         logger.error({ err: err.message, groupId }, 'Failed to publish membership.invalidated to Redis Pub/Sub');
+      }
+    },
+
+    /**
+     * Publishes a delivered_messages event to Redis Pub/Sub on relay:pubsub:messages.
+     *
+     * @param {Object} params
+     * @param {string} params.recipientUserId - Target user UUID (original sender)
+     * @param {Array<string>} params.messageIds - Message UUIDs newly delivered
+     * @returns {Promise<void>}
+     */
+    async publishDeliveredMessages({ recipientUserId, messageIds }) {
+      try {
+        const payloadStr = formatPubSubDeliveredMessages({ recipientUserId, messageIds });
+
+        if (publisher.status !== 'ready' && publisher.status !== 'connecting') {
+          await publisher.connect().catch(() => {});
+        }
+
+        await publisher.publish(CHANNEL_MESSAGES, payloadStr);
+        logger.debug({ recipientUserId, count: messageIds.length }, 'Published delivered_messages to Redis Pub/Sub');
+      } catch (err) {
+        logger.warn({ err: err.message, recipientUserId, count: messageIds?.length }, 'Failed to publish delivered_messages to Redis Pub/Sub');
+        throw err;
+      }
+    },
+
+    /**
+     * Publishes a read_messages event to Redis Pub/Sub on relay:pubsub:messages.
+     *
+     * @param {Object} params
+     * @param {string} params.recipientUserId - Target user UUID (original sender)
+     * @param {Array<string>} params.messageIds - Message UUIDs newly marked read
+     * @returns {Promise<void>}
+     */
+    async publishReadMessages({ recipientUserId, messageIds }) {
+      try {
+        const payloadStr = formatPubSubReadMessages({ recipientUserId, messageIds });
+
+        if (publisher.status !== 'ready' && publisher.status !== 'connecting') {
+          await publisher.connect().catch(() => {});
+        }
+
+        await publisher.publish(CHANNEL_MESSAGES, payloadStr);
+        logger.debug({ recipientUserId, count: messageIds.length }, 'Published read_messages to Redis Pub/Sub');
+      } catch (err) {
+        logger.warn({ err: err.message, recipientUserId, count: messageIds?.length }, 'Failed to publish read_messages to Redis Pub/Sub');
+        throw err;
       }
     },
 

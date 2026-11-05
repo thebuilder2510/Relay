@@ -31,6 +31,7 @@ const { ConnectionManager, connectionManager } = await import('../src/ws/connect
 const { getClientIp } = await import('../src/core/utils/ip.js');
 const { WebSocket } = await import('ws');
 const { messagesRepository } = await import('../src/modules/messages/repository.js');
+const { messagesService } = await import('../src/modules/messages/service.js');
 const { usersService } = await import('../src/modules/users/service.js');
 const { configureApp } = await import('../src/bootstrap.js');
 const { createMembershipCache } = await import('../src/modules/groups/membershipCache.js');
@@ -4503,6 +4504,602 @@ async function runSmokeTests() {
     const section16RateKeys = await redis.keys('relay:ratelimit:*');
     if (section16RateKeys.length > 0) await redis.del(...section16RateKeys);
     console.log('[smoke] Cleaned up Section 16 test users, groups, and rate keys');
+
+    // =========================================================================
+    // SECTION 17: TASK-014 Read Receipts and Read State
+    // =========================================================================
+    console.log('[smoke] Starting Section 17: TASK-014 Read Receipts and Read State...');
+
+    const userPhone14A = '+19999140001';
+    const userPhone14B = '+19999140002';
+    const userPhone14C = '+19999140003';
+
+    // Cleanup any existing data for Section 17
+    await pool.query("DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999914%') OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999914%')");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999914%'");
+
+    const userHash14 = await hashPassword('Password123!@#');
+    const user14A = (await pool.query(
+      "INSERT INTO users (id, name, number, password_hash) VALUES ($1, $2, $3, $4) RETURNING *",
+      [crypto.randomUUID(), 'Alice 14', userPhone14A, userHash14]
+    )).rows[0];
+    const user14B = (await pool.query(
+      "INSERT INTO users (id, name, number, password_hash) VALUES ($1, $2, $3, $4) RETURNING *",
+      [crypto.randomUUID(), 'Bob 14', userPhone14B, userHash14]
+    )).rows[0];
+    const user14C = (await pool.query(
+      "INSERT INTO users (id, name, number, password_hash) VALUES ($1, $2, $3, $4) RETURNING *",
+      [crypto.randomUUID(), 'Charlie 14', userPhone14C, userHash14]
+    )).rows[0];
+
+    const token14A = signToken(user14A.id);
+    const token14B = signToken(user14B.id);
+    const token14C = signToken(user14C.id);
+
+    const ws14A = await connectWs({ token: token14A });
+    const ws14B = await connectWs({ token: token14B });
+    const ws14C = await connectWs({ token: token14C });
+
+    // -------------------------------------------------------------------------
+    // Check 1: Bounds Validation: > 100 unique IDs rejected with VALIDATION_ERROR
+    // -------------------------------------------------------------------------
+    const ids101 = Array.from({ length: 101 }, () => crypto.randomUUID());
+    const res1 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: ids101,
+      },
+    });
+    assert(res1.type === 'error', 'Check 1: read_messages with > 100 unique IDs rejected with error frame');
+    assert(res1.payload?.code === 'VALIDATION_ERROR', 'Check 1: Error code is VALIDATION_ERROR');
+
+    // -------------------------------------------------------------------------
+    // Check 2: Deduplication: Array with duplicate IDs totaling <= 100 unique is accepted
+    // -------------------------------------------------------------------------
+    const dupId = crypto.randomUUID();
+    const res2 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [dupId, dupId, dupId, dupId, dupId],
+      },
+    });
+    assert(res2.type === 'ack', 'Check 2: Array with duplicate IDs accepted');
+    assert(res2.payload?.event === 'read_messages', 'Check 2: ACK event is read_messages');
+    assert(res2.payload?.status === 'ok', 'Check 2: ACK status is ok');
+    assert(Array.isArray(res2.payload?.messageIds), 'Check 2: ACK messageIds is array');
+    assert(res2.payload?.messageIds.length === 0, 'Check 2: Non-matching ID returns empty messageIds array');
+
+    // -------------------------------------------------------------------------
+    // Check 3: Self-target Rejection: to === ws.userId rejected with VALIDATION_ERROR
+    // -------------------------------------------------------------------------
+    const res3 = await sendWsRpc(ws14A, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [crypto.randomUUID()],
+      },
+    });
+    assert(res3.type === 'error', 'Check 3: Target user self rejected with error frame');
+    assert(res3.payload?.code === 'VALIDATION_ERROR', 'Check 3: Error code is VALIDATION_ERROR');
+
+    // -------------------------------------------------------------------------
+    // Check 4: Unauthorized Boundary: Attempting to read someone else's messages
+    // -------------------------------------------------------------------------
+    const msgIdAC = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at) VALUES ($1, $2, $3, $4, now())',
+      [msgIdAC, user14A.id, user14C.id, 'Message for Charlie']
+    );
+
+    let aliceSawNotif4 = false;
+    const h4 = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'delivered_messages' || m.type === 'read_messages') {
+          aliceSawNotif4 = true;
+        }
+      } catch {}
+    };
+    ws14A.on('message', h4);
+
+    const res4 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgIdAC],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    ws14A.removeListener('message', h4);
+
+    assert(res4.type === 'ack', 'Check 4: Unauthorized read attempt returns ACK');
+    assert(res4.payload?.status === 'ok', 'Check 4: Status is ok');
+    assert(res4.payload?.messageIds.length === 0, 'Check 4: messageIds is empty array (0 rows updated)');
+    assert(aliceSawNotif4 === false, 'Check 4: Zero receipt notifications emitted for unauthorized read');
+
+    // -------------------------------------------------------------------------
+    // Check 5: Non-existent IDs
+    // -------------------------------------------------------------------------
+    const res5 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [crypto.randomUUID(), crypto.randomUUID()],
+      },
+    });
+    assert(res5.type === 'ack', 'Check 5: Non-existent IDs returns ACK');
+    assert(res5.payload?.messageIds.length === 0, 'Check 5: messageIds is empty');
+
+    // -------------------------------------------------------------------------
+    // Check 6: Primary Transition: Delivered to Read
+    // -------------------------------------------------------------------------
+    const msgId6 = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at) VALUES ($1, $2, $3, $4, now())',
+      [msgId6, user14A.id, user14B.id, 'Alice to Bob delivered']
+    );
+
+    let aliceReadNotif6 = null;
+    let aliceDeliveredNotif6 = null;
+    const h6 = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'read_messages') aliceReadNotif6 = m;
+        if (m.type === 'delivered_messages') aliceDeliveredNotif6 = m;
+      } catch {}
+    };
+    ws14A.on('message', h6);
+
+    const res6 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgId6],
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 100));
+    ws14A.removeListener('message', h6);
+
+    assert(res6.type === 'ack', 'Check 6: Bob receives direct ACK');
+    assert(res6.payload?.event === 'read_messages', 'Check 6: ACK event is read_messages');
+    assert(res6.payload?.status === 'ok', 'Check 6: ACK status is ok');
+    assert(res6.payload?.messageIds.includes(msgId6), 'Check 6: ACK contains msgId6');
+
+    // Verify PostgreSQL state
+    const { rows: rows6 } = await pool.query('SELECT read_at, delivered_at FROM messages WHERE id = $1', [msgId6]);
+    assert(rows6[0].read_at !== null, 'Check 6: Database read_at is not null');
+    assert(rows6[0].delivered_at !== null, 'Check 6: Database delivered_at remains not null');
+    assert(
+      rows6[0].read_at === null || rows6[0].delivered_at !== null,
+      'Check 6: Database CHECK constraint satisfied'
+    );
+
+    // Verify notifications sent to Alice
+    assert(aliceReadNotif6 !== null, 'Check 6: Alice receives read_messages notification');
+    assert(aliceReadNotif6.payload?.messageIds.includes(msgId6), 'Check 6: read_messages contains msgId6');
+    assert(aliceDeliveredNotif6 === null, 'Check 6: Alice receives zero delivered_messages (was already delivered)');
+
+    // -------------------------------------------------------------------------
+    // Check 7: Already-Read Idempotency
+    // -------------------------------------------------------------------------
+    let aliceSawNotif7 = false;
+    const h7 = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'read_messages' || m.type === 'delivered_messages') aliceSawNotif7 = true;
+      } catch {}
+    };
+    ws14A.on('message', h7);
+
+    const res7 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgId6],
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    ws14A.removeListener('message', h7);
+
+    assert(res7.type === 'ack', 'Check 7: Repeated read returns ACK');
+    assert(res7.payload?.messageIds.length === 0, 'Check 7: Already-read message returned in empty array');
+    assert(aliceSawNotif7 === false, 'Check 7: Zero notifications published on already-read message');
+
+    // -------------------------------------------------------------------------
+    // Check 8: Undelivered-to-Delivered Transition (Both Notifications)
+    // -------------------------------------------------------------------------
+    const msgId8 = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at, read_at) VALUES ($1, $2, $3, $4, NULL, NULL)',
+      [msgId8, user14A.id, user14B.id, 'Offline message from Alice']
+    );
+
+    let aliceReadNotif8 = null;
+    let aliceDeliveredNotif8 = null;
+    const h8 = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'read_messages') aliceReadNotif8 = m;
+        if (m.type === 'delivered_messages') aliceDeliveredNotif8 = m;
+      } catch {}
+    };
+    ws14A.on('message', h8);
+
+    const res8 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgId8],
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 100));
+    ws14A.removeListener('message', h8);
+
+    assert(res8.type === 'ack', 'Check 8: Bob receives ACK for offline message');
+    assert(res8.payload?.messageIds.includes(msgId8), 'Check 8: ACK contains msgId8');
+
+    // Verify DB state
+    const { rows: rows8 } = await pool.query('SELECT delivered_at, read_at FROM messages WHERE id = $1', [msgId8]);
+    assert(rows8[0].delivered_at !== null, 'Check 8: delivered_at set from NULL to now()');
+    assert(rows8[0].read_at !== null, 'Check 8: read_at set from NULL to now()');
+
+    // Both notifications received by Alice
+    assert(aliceDeliveredNotif8 !== null, 'Check 8: Alice receives delivered_messages notification');
+    assert(aliceDeliveredNotif8.payload?.messageIds.includes(msgId8), 'Check 8: delivered_messages contains msgId8');
+    assert(aliceReadNotif8 !== null, 'Check 8: Alice receives read_messages notification');
+    assert(aliceReadNotif8.payload?.messageIds.includes(msgId8), 'Check 8: read_messages contains msgId8');
+
+    // -------------------------------------------------------------------------
+    // Check 9: Cross-Instance Routing for Both Notification Types
+    // -------------------------------------------------------------------------
+    server2 = http.createServer(app);
+    const sub2 = createRedisClient();
+    const cm2 = new ConnectionManager();
+    const composition2 = configureApp({
+      app,
+      server: server2,
+      publisher: redis,
+      subscriber: sub2,
+      dbPool: pool,
+      connectionManager: cm2,
+    });
+    await composition2.pubsub.start();
+    await new Promise((resolve) => server2.listen(3100, resolve));
+
+    // Alice connected to Instance 1 (port 3099 via ws14A)
+    // Bob connected to Instance 2 (port 3100)
+    const ws14B_inst2 = await connectWs({ token: token14B, port: 3100 });
+
+    const msgId9 = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at, read_at) VALUES ($1, $2, $3, $4, NULL, NULL)',
+      [msgId9, user14A.id, user14B.id, 'Cross-instance offline message']
+    );
+
+    let aliceDeliveredNotif9 = null;
+    let aliceReadNotif9 = null;
+    const h9 = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'delivered_messages') aliceDeliveredNotif9 = m;
+        if (m.type === 'read_messages') aliceReadNotif9 = m;
+      } catch {}
+    };
+    ws14A.on('message', h9);
+
+    const res9 = await sendWsRpc(ws14B_inst2, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgId9],
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+    ws14A.removeListener('message', h9);
+
+    assert(res9.type === 'ack', 'Check 9: Bob on Instance 2 receives direct ACK');
+    assert(res9.payload?.messageIds.includes(msgId9), 'Check 9: Bob ACK contains msgId9');
+
+    assert(aliceDeliveredNotif9 !== null, 'Check 9: Alice on Instance 1 receives delivered_messages via Redis Pub/Sub');
+    assert(aliceDeliveredNotif9.payload?.messageIds.includes(msgId9), 'Check 9: delivered_messages contains msgId9');
+    assert(aliceReadNotif9 !== null, 'Check 9: Alice on Instance 1 receives read_messages via Redis Pub/Sub');
+    assert(aliceReadNotif9.payload?.messageIds.includes(msgId9), 'Check 9: read_messages contains msgId9');
+
+    ws14B_inst2.close();
+    await composition2.gateway.closeGateway();
+    await composition2.pubsub.close();
+    await new Promise((resolve) => server2.close(resolve));
+    server2 = null;
+
+    // -------------------------------------------------------------------------
+    // Check 10: Strengthened Rollback Test (Failure after UPDATE but before COMMIT)
+    // -------------------------------------------------------------------------
+    const msgId10 = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at, read_at) VALUES ($1, $2, $3, $4, NULL, NULL)',
+      [msgId10, user14A.id, user14B.id, 'Rollback test message']
+    );
+
+    let inTxReadAtNotNull = false;
+    let rollbackErrorCaught = false;
+    try {
+      await messagesService.markMessagesRead({
+        currentUserId: user14B.id,
+        senderId: user14A.id,
+        messageIds: [msgId10],
+        _onBeforeCommit: async (txClient) => {
+          // Query using the same transaction client to verify UPDATE succeeded before throwing
+          const { rows } = await txClient.query(
+            'SELECT read_at, delivered_at FROM messages WHERE id = $1',
+            [msgId10]
+          );
+          if (rows[0]?.read_at !== null) {
+            inTxReadAtNotNull = true;
+          }
+          throw new Error('Simulated database crash before COMMIT');
+        },
+      });
+    } catch (err) {
+      rollbackErrorCaught = true;
+      assert(err.message === 'Simulated database crash before COMMIT', 'Check 10: Injected error rethrown');
+    }
+    assert(inTxReadAtNotNull === true, 'Check 10: In-transaction query confirms read_at was updated before rollback');
+    assert(rollbackErrorCaught === true, 'Check 10: markMessagesRead rejected on pre-commit error');
+
+    // Verify PostgreSQL state rolled back
+    const { rows: rows10 } = await pool.query('SELECT read_at, delivered_at FROM messages WHERE id = $1', [msgId10]);
+    assert(rows10[0].read_at === null, 'Check 10: read_at remains NULL in PostgreSQL after rollback');
+    assert(rows10[0].delivered_at === null, 'Check 10: delivered_at remains NULL in PostgreSQL after rollback');
+
+    // Also verify through WebSocket gateway that a failure returns error frame and ZERO notifications
+    const origMark = messagesService.markMessagesRead;
+    messagesService.markMessagesRead = async () => {
+      throw new Error('Simulated gateway database error');
+    };
+
+    let aliceSawNotif10 = false;
+    const h10 = () => { aliceSawNotif10 = true; };
+    ws14A.on('message', h10);
+
+    const res10 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgId10],
+      },
+    });
+
+    messagesService.markMessagesRead = origMark;
+    await new Promise((r) => setTimeout(r, 60));
+    ws14A.removeListener('message', h10);
+
+    assert(res10.type === 'error', 'Check 10: Gateway sends error frame on database failure');
+    assert(res10.payload?.code === 'INTERNAL_ERROR', 'Check 10: Error code is INTERNAL_ERROR');
+    assert(aliceSawNotif10 === false, 'Check 10: Zero Redis notifications emitted on failure');
+
+    // -------------------------------------------------------------------------
+    // Check 11: Resilient Redis Publication Failure
+    // -------------------------------------------------------------------------
+    const msgId11 = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at, read_at) VALUES ($1, $2, $3, $4, NULL, NULL)',
+      [msgId11, user14A.id, user14B.id, 'Redis failure resilience message']
+    );
+
+    const origPubDelivered = pubsub.publishDeliveredMessages;
+    let deliveredAttempted = false;
+    pubsub.publishDeliveredMessages = async () => {
+      deliveredAttempted = true;
+      throw new Error('Simulated Redis Pub/Sub network error on delivered_messages');
+    };
+
+    let aliceReadNotif11 = null;
+    const h11 = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'read_messages') aliceReadNotif11 = m;
+      } catch {}
+    };
+    ws14A.on('message', h11);
+
+    const res11 = await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgId11],
+      },
+    });
+
+    pubsub.publishDeliveredMessages = origPubDelivered;
+    await new Promise((r) => setTimeout(r, 100));
+    ws14A.removeListener('message', h11);
+
+    assert(deliveredAttempted === true, 'Check 11: publishDeliveredMessages was attempted');
+    assert(res11.type === 'ack', 'Check 11: Bob receives success ACK despite delivered_messages Pub/Sub failure');
+    assert(res11.payload?.status === 'ok', 'Check 11: ACK status is ok');
+    assert(res11.payload?.messageIds.includes(msgId11), 'Check 11: ACK contains msgId11');
+
+    // Verify PostgreSQL committed
+    const { rows: rows11 } = await pool.query('SELECT read_at, delivered_at FROM messages WHERE id = $1', [msgId11]);
+    assert(rows11[0].read_at !== null, 'Check 11: Database row remains durably committed');
+
+    // Verify publishReadMessages was still executed and delivered to Alice (independent try/catch)
+    assert(aliceReadNotif11 !== null, 'Check 11: Alice still receives read_messages notification despite delivered_messages failure');
+    assert(aliceReadNotif11.payload?.messageIds.includes(msgId11), 'Check 11: read_messages payload contains msgId11');
+
+    // -------------------------------------------------------------------------
+    // Check 12: Explicit Execution Ordering & Direct ACK Drop Independence
+    // -------------------------------------------------------------------------
+    const msgId12A = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at, read_at) VALUES ($1, $2, $3, $4, NULL, NULL)',
+      [msgId12A, user14A.id, user14B.id, 'Execution order test message']
+    );
+
+    const executionSequence = [];
+    const origMark12 = messagesService.markMessagesRead;
+    messagesService.markMessagesRead = async function (params) {
+      return origMark12.call(this, {
+        ...params,
+        _onStep: (step) => executionSequence.push(step),
+      });
+    };
+
+    const serverWs14B = connectionManager.getUserConnections(user14B.id)[0];
+    assert(serverWs14B, 'Check 12: Bob server socket is registered in connectionManager');
+    const origServerSend12 = serverWs14B.send;
+    serverWs14B.send = function (data, ...rest) {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'ack' && m.payload?.event === 'read_messages') {
+          executionSequence.push('DIRECT_ACK');
+        }
+      } catch {}
+      return origServerSend12.apply(this, [data, ...rest]);
+    };
+
+    const origPublishDelivered12 = pubsub.publishDeliveredMessages;
+    const origPublishRead12 = pubsub.publishReadMessages;
+    pubsub.publishDeliveredMessages = async function (...args) {
+      executionSequence.push('PUBLISH_DELIVERED');
+      return origPublishDelivered12.apply(this, args);
+    };
+    pubsub.publishReadMessages = async function (...args) {
+      executionSequence.push('PUBLISH_READ');
+      return origPublishRead12.apply(this, args);
+    };
+
+    let clientReceivedAck12 = false;
+    const h12Order = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'ack' && m.payload?.event === 'read_messages') {
+          clientReceivedAck12 = true;
+        }
+      } catch {}
+    };
+    ws14B.on('message', h12Order);
+
+    await sendWsRpc(ws14B, {
+      type: 'read_messages',
+      requestId: crypto.randomUUID(),
+      payload: {
+        to: user14A.id,
+        messageIds: [msgId12A],
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    ws14B.removeListener('message', h12Order);
+    serverWs14B.send = origServerSend12;
+    messagesService.markMessagesRead = origMark12;
+    pubsub.publishDeliveredMessages = origPublishDelivered12;
+    pubsub.publishReadMessages = origPublishRead12;
+
+    assert(clientReceivedAck12 === true, 'Check 12: Client received direct success ACK');
+    assert(
+      executionSequence.indexOf('BEGIN') < executionSequence.indexOf('UPDATE'),
+      'Check 12: BEGIN strictly precedes UPDATE'
+    );
+    assert(
+      executionSequence.indexOf('UPDATE') < executionSequence.indexOf('COMMIT'),
+      'Check 12: UPDATE strictly precedes COMMIT'
+    );
+    assert(
+      executionSequence.indexOf('COMMIT') < executionSequence.indexOf('DIRECT_ACK'),
+      'Check 12: COMMIT strictly precedes direct success ACK'
+    );
+    assert(
+      executionSequence.indexOf('DIRECT_ACK') < executionSequence.indexOf('PUBLISH_DELIVERED'),
+      'Check 12: DIRECT_ACK strictly precedes delivered_messages publication'
+    );
+    assert(
+      executionSequence.indexOf('DIRECT_ACK') < executionSequence.indexOf('PUBLISH_READ'),
+      'Check 12: DIRECT_ACK strictly precedes read_messages publication'
+    );
+    assert(
+      executionSequence.indexOf('COMMIT') < executionSequence.indexOf('PUBLISH_DELIVERED'),
+      'Check 12: COMMIT strictly precedes delivered_messages publication'
+    );
+    assert(
+      executionSequence.indexOf('COMMIT') < executionSequence.indexOf('PUBLISH_READ'),
+      'Check 12: COMMIT strictly precedes read_messages publication'
+    );
+
+    // Also assert that if the direct ACK drops (socket terminates right after dispatch),
+    // post-commit notifications to sender are still delivered
+    const msgId12B = crypto.randomUUID();
+    await pool.query(
+      'INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at, read_at) VALUES ($1, $2, $3, $4, NULL, NULL)',
+      [msgId12B, user14A.id, user14B.id, 'ACK drop resilience message']
+    );
+
+    // Open a temporary socket for Bob that will be abruptly closed
+    const ws14B_drop = await connectWs({ token: token14B });
+    let aliceReadNotif12 = null;
+    const h12Drop = (data) => {
+      try {
+        const m = JSON.parse(data.toString());
+        if (m.type === 'read_messages' && m.payload?.messageIds?.includes(msgId12B)) {
+          aliceReadNotif12 = m;
+        }
+      } catch {}
+    };
+    ws14A.on('message', h12Drop);
+
+    // Send read_messages and terminate socket once frame is written to socket
+    await new Promise((resolve) => {
+      ws14B_drop.send(
+        JSON.stringify({
+          type: 'read_messages',
+          requestId: crypto.randomUUID(),
+          payload: {
+            to: user14A.id,
+            messageIds: [msgId12B],
+          },
+        }),
+        () => {
+          ws14B_drop.terminate();
+          resolve();
+        }
+      );
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+    ws14A.removeListener('message', h12Drop);
+
+    const { rows: rows12B } = await pool.query('SELECT read_at FROM messages WHERE id = $1', [msgId12B]);
+    assert(rows12B[0]?.read_at !== null, 'Check 12: Message was committed despite socket termination');
+    assert(aliceReadNotif12 !== null, 'Check 12: Sender still received post-commit notification despite direct ACK drop');
+
+    // Teardown Section 17 resources
+    ws14A.close();
+    ws14B.close();
+    ws14C.close();
+    await new Promise((r) => setTimeout(r, 50));
+
+    await pool.query("DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999914%') OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999914%')");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999914%'");
+    const section17RateKeys = await redis.keys('relay:ratelimit:*');
+    if (section17RateKeys.length > 0) await redis.del(...section17RateKeys);
+    console.log('[smoke] Cleaned up Section 17 test users, messages, and rate keys');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;

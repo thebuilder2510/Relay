@@ -120,4 +120,41 @@ export const messagesRepository = {
       message: existing,
     };
   },
+
+  /**
+   * Atomically transitions matching messages to read and delivered (if previously undelivered),
+   * using a row-locking CTE to capture the pre-update delivery state without race conditions.
+   *
+   * @param {import('pg').PoolClient|import('pg').Pool} [executor=pool] - Query executor
+   * @param {Object} params
+   * @param {Array<string>} params.messageIds - Deduplicated requested message UUIDs (max 100)
+   * @param {string} params.senderId - Original sender UUID (from 'to' parameter)
+   * @param {string} params.receiverId - Authenticated recipient UUID
+   * @returns {Promise<Array<{ id: string, sender_id: string, was_undelivered: boolean }>>}
+   */
+  async markMessagesAsRead(executor, { messageIds, senderId, receiverId }) {
+    const client = executor || pool;
+    const query = `
+      WITH eligible AS (
+        SELECT id, (delivered_at IS NULL) AS was_undelivered
+        FROM messages
+        WHERE id = ANY($1::uuid[])
+          AND sender_id = $2
+          AND receiver_id = $3
+          AND read_at IS NULL
+        FOR UPDATE
+      ),
+      updated AS (
+        UPDATE messages AS m
+        SET read_at = now(),
+            delivered_at = COALESCE(m.delivered_at, now())
+        FROM eligible AS e
+        WHERE m.id = e.id
+        RETURNING m.id, m.sender_id, e.was_undelivered
+      )
+      SELECT id, sender_id, was_undelivered FROM updated;
+    `;
+    const { rows } = await client.query(query, [messageIds, senderId, receiverId]);
+    return rows;
+  },
 };

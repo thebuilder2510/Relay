@@ -14,7 +14,9 @@ import {
   sendGroupMessagePayloadSchema,
   directTypingPayloadSchema,
   groupTypingPayloadSchema,
+  readMessagesPayloadSchema,
   formatWsAck,
+  formatWsReadMessagesAck,
 } from './validator.js';
 import { sendWsSafe } from './send.js';
 import { messagesService } from '../modules/messages/service.js';
@@ -797,6 +799,105 @@ export function createWebSocketGateway({
               userId: ws.userId,
               isTyping: event.type === 'group_typing',
             });
+          }
+
+          return;
+        }
+
+        if (event.type === 'read_messages') {
+          // 1. Strict validation of read_messages payload
+          const payloadResult = readMessagesPayloadSchema.safeParse(event.payload);
+          if (!payloadResult.success) {
+            const firstIssue =
+              payloadResult.error.issues[0]?.message || 'Invalid read_messages payload';
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: 'VALIDATION_ERROR',
+                message: firstIssue,
+              })
+            );
+            return;
+          }
+
+          const { to, messageIds } = payloadResult.data;
+
+          // 2. Mark messages as read in PostgreSQL within atomic transaction
+          let markResult;
+          try {
+            markResult = await messagesService.markMessagesRead({
+              currentUserId: ws.userId,
+              senderId: to,
+              messageIds,
+            });
+          } catch (err) {
+            if (err instanceof AppError) {
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: err.code,
+                  message: err.message,
+                })
+              );
+            } else {
+              logger.error(
+                { err: err.message, requestId: event.requestId, userId: ws.userId, to },
+                'Failed to mark messages as read'
+              );
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: ERROR_CODES.INTERNAL_ERROR,
+                  message: 'Internal server error',
+                })
+              );
+            }
+            return;
+          }
+
+          const { updatedIds, newlyDeliveredIds } = markResult;
+
+          // 3. PostgreSQL COMMIT succeeded: send direct success ACK to requesting socket
+          // Contains only IDs actually updated by the database (or [] if none updated)
+          sendWsSafe(
+            ws,
+            formatWsReadMessagesAck({
+              requestId: event.requestId,
+              messageIds: updatedIds,
+            })
+          );
+
+          // 4. Post-commit: publish receipt notifications independently
+          // Failure to deliver direct ACK or failure in one notification must not prevent the other
+          if (newlyDeliveredIds.length > 0) {
+            try {
+              await pubsub.publishDeliveredMessages({
+                recipientUserId: to,
+                messageIds: newlyDeliveredIds,
+              });
+            } catch (pubErr) {
+              logger.warn(
+                { err: pubErr.message, to, count: newlyDeliveredIds.length },
+                'Failed to publish delivered_messages notification to Redis Pub/Sub after commit'
+              );
+            }
+          }
+
+          if (updatedIds.length > 0) {
+            try {
+              await pubsub.publishReadMessages({
+                recipientUserId: to,
+                messageIds: updatedIds,
+              });
+            } catch (pubErr) {
+              logger.warn(
+                { err: pubErr.message, to, count: updatedIds.length },
+                'Failed to publish read_messages notification to Redis Pub/Sub after commit'
+              );
+            }
           }
 
           return;

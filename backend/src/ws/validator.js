@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { READ_IDS_MAX } from '../modules/messages/constants.js';
+
+export { READ_IDS_MAX };
 
 /**
  * Common inbound WebSocket event envelope schema.
@@ -493,6 +496,131 @@ export function formatPubSubMembershipInvalidated({ groupId }) {
     occurredAt: new Date().toISOString(),
     payload: {
       groupId,
+    },
+  });
+}
+
+/**
+ * Strict schema for inbound read_messages event payload.
+ * Enforces recipient UUID, bounded unique messageIds array (1 to READ_IDS_MAX).
+ */
+export const readMessagesPayloadSchema = z
+  .object({
+    to: z
+      .string({ required_error: 'to is required' })
+      .uuid('to must be a valid UUID'),
+    messageIds: z
+      .array(z.string().uuid('messageIds items must be valid UUIDs'), {
+        required_error: 'messageIds is required',
+      })
+      .min(1, 'messageIds must contain at least 1 message ID'),
+  })
+  .strict()
+  .refine(
+    (data) => new Set(data.messageIds).size <= READ_IDS_MAX,
+    {
+      message: `Cannot specify more than ${READ_IDS_MAX} unique message IDs`,
+      path: ['messageIds'],
+    }
+  );
+
+/**
+ * Formats a direct success ACK frame for read_messages.
+ *
+ * @param {Object} params
+ * @param {string} params.requestId - Client request UUID
+ * @param {Array<string>} [params.messageIds=[]] - IDs actually updated by the database
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsReadMessagesAck({ requestId, messageIds = [] }) {
+  return JSON.stringify({
+    type: 'ack',
+    requestId,
+    payload: {
+      event: 'read_messages',
+      status: 'ok',
+      messageIds,
+    },
+  });
+}
+
+/**
+ * Formats an outbound delivered_messages notification frame for the original sender.
+ *
+ * @param {Object} params
+ * @param {Array<string>} params.messageIds - Message UUIDs newly delivered
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsDeliveredMessages({ messageIds }) {
+  return JSON.stringify({
+    type: 'delivered_messages',
+    payload: {
+      messageIds,
+    },
+  });
+}
+
+/**
+ * Formats an outbound read_messages notification frame for the original sender.
+ *
+ * @param {Object} params
+ * @param {Array<string>} params.messageIds - Message UUIDs newly read
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsReadMessages({ messageIds }) {
+  return JSON.stringify({
+    type: 'read_messages',
+    payload: {
+      messageIds,
+    },
+  });
+}
+
+/**
+ * Strict schema for the payload of receipt Redis Pub/Sub events (delivered_messages / read_messages).
+ */
+export const receiptPubSubPayloadSchema = z
+  .object({
+    recipientUserId: z.string().uuid('recipientUserId must be a valid UUID'),
+    messageIds: z.array(z.string().uuid('messageId must be a valid UUID')).min(1),
+  })
+  .strict();
+
+/**
+ * Formats a versioned delivered_messages Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {string} params.recipientUserId - Original sender UUID to receive the notification
+ * @param {Array<string>} params.messageIds - Message UUIDs newly delivered
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubDeliveredMessages({ recipientUserId, messageIds }) {
+  return JSON.stringify({
+    event: 'delivered_messages',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      recipientUserId,
+      messageIds,
+    },
+  });
+}
+/**
+ * Formats a versioned read_messages Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {string} params.recipientUserId - Original sender UUID to receive the notification
+ * @param {Array<string>} params.messageIds - Message UUIDs newly read
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubReadMessages({ recipientUserId, messageIds }) {
+  return JSON.stringify({
+    event: 'read_messages',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      recipientUserId,
+      messageIds,
     },
   });
 }
