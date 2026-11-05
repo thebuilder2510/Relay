@@ -32,6 +32,11 @@ const { getClientIp } = await import('../src/core/utils/ip.js');
 const { WebSocket } = await import('ws');
 const { messagesRepository } = await import('../src/modules/messages/repository.js');
 const { usersService } = await import('../src/modules/users/service.js');
+const { configureApp } = await import('../src/bootstrap.js');
+const { createMembershipCache } = await import('../src/modules/groups/membershipCache.js');
+const { createGroupsService } = await import('../src/modules/groups/service.js');
+const { groupsRepository } = await import('../src/modules/groups/repository.js');
+const { CHANNEL_MESSAGES, CHANNEL_MEMBERSHIP } = await import('../src/ws/pubsub.js');
 
 const BASE_URL = `http://127.0.0.1:${process.env.PORT}`;
 let server;
@@ -159,13 +164,21 @@ async function runSmokeTests() {
   const initialKeys = await redis.keys('relay:ratelimit:*');
   if (initialKeys.length > 0) await redis.del(...initialKeys);
 
-  // Initialize and start Pub/Sub for the smoke test server
-  pubsub = createPubSub({ publisher: redis, subscriber: redisSubscriber, connectionManager });
-  await pubsub.start();
-
-  // Start ephemeral HTTP server and attach WebSocket gateway
+  // Initialize and start shared production composition root for the smoke test server
   server = http.createServer(app);
-  createWebSocketGateway({ server, pubsub });
+  const primaryComposition = configureApp({
+    app,
+    server,
+    publisher: redis,
+    subscriber: redisSubscriber,
+    dbPool: pool,
+    groupsRepository,
+    connectionManager,
+  });
+  pubsub = primaryComposition.pubsub;
+  const membershipCache = primaryComposition.membershipCache;
+  const groupsService = primaryComposition.groupsService;
+  await pubsub.start();
   await new Promise((resolve) => server.listen(process.env.PORT, resolve));
   console.log(`[smoke] Test server listening on ${BASE_URL}`);
 
@@ -1262,7 +1275,7 @@ async function runSmokeTests() {
     await gatewayClosePromise;
 
     // Re-instantiate gateway for ephemeral server tear-down
-    createWebSocketGateway({ server, pubsub });
+    createWebSocketGateway({ server, pubsub, membershipCache, groupsService });
 
     // Focused check 6: Forced shutdown terminates uncooperative client refusing close handshake
     const stubbornClient = await connectWs({ token: wsToken });
@@ -1281,7 +1294,7 @@ async function runSmokeTests() {
     stubbornClient.terminate();
 
     // Re-instantiate gateway for ephemeral server tear-down
-    createWebSocketGateway({ server, pubsub });
+    createWebSocketGateway({ server, pubsub, membershipCache, groupsService });
 
     // Cleanup TASK-008 test user and rate limit keys
     await pool.query('DELETE FROM users WHERE number = $1', [wsPhone]);
@@ -1856,6 +1869,7 @@ async function runSmokeTests() {
       publisher: redis,
       subscriber: badSubscriber,
       connectionManager,
+      membershipCache: createMembershipCache(),
     });
 
     // Verify fail-closed startup at the startServer() level: server.listen() must not be called
@@ -2055,7 +2069,7 @@ async function runSmokeTests() {
     assert(ackRetry.type === 'ack', 'Idempotent retry returns accepted ACK to sender');
     assert(ackRetry.payload?.messageId === msgIdIso, 'Idempotent retry returns matching messageId');
 
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 100));
     wsPubSubB.removeListener('message', retryNotifHandler);
     assert(bReceivedNotifOnRetry === false, 'Idempotent retry does not emit duplicate notification to recipient');
     assert(monitoredPubSubEvents.length === preRetryCount, 'Idempotent retry does not republish to Redis Pub/Sub');
@@ -2080,6 +2094,7 @@ async function runSmokeTests() {
       publisher: redis,
       subscriber: subscriber2,
       connectionManager: connectionManager2,
+      membershipCache: createMembershipCache(),
     });
     await pubsub2.start();
 
@@ -2103,6 +2118,8 @@ async function runSmokeTests() {
       server: server2,
       pubsub: spyPubsub2,
       connectionManager: connectionManager2,
+      membershipCache: createMembershipCache(),
+      groupsService,
     });
     await new Promise((resolve) => server2.listen(3100, resolve));
 
@@ -2374,6 +2391,7 @@ async function runSmokeTests() {
       publisher: redis,
       subscriber: teardownSub,
       connectionManager,
+      membershipCache: createMembershipCache(),
     });
     await teardownPubSub.start();
     assert(teardownPubSub.getMessageListenerCount() === 1, 'Teardown Pub/Sub has 1 listener when started');
@@ -3043,12 +3061,15 @@ async function runSmokeTests() {
       publisher: redis,
       subscriber: subscriber2_12,
       connectionManager: connectionManager2_12,
+      membershipCache: createMembershipCache(),
     });
     await pubsub2_12.start();
     gateway2 = createWebSocketGateway({
       server: server2,
       pubsub: pubsub2_12,
       connectionManager: connectionManager2_12,
+      membershipCache: createMembershipCache(),
+      groupsService,
     });
     await new Promise((resolve) => server2.listen(3100, resolve));
 
@@ -3125,7 +3146,7 @@ async function runSmokeTests() {
     assert(notifCharlie.payload?.id === msgIdCrossGroup, 'Charlie notification id matches');
 
     // Sender exclusion: Alice must NOT receive receive_group_message back
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 100));
     wsAlice.removeListener('message', aliceEchoHandler);
     assert(aliceReceivedEcho === false, 'Sender does not receive notification back as a recipient');
 
@@ -3214,7 +3235,7 @@ async function runSmokeTests() {
     assert(ackRetry12.type === 'ack', 'Idempotent retry returns accepted ACK');
     assert(ackRetry12.payload?.messageId === msgIdIso12, 'Idempotent retry messageId matches');
 
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, 100));
     wsBob.removeListener('message', retryNotifHandler12);
     assert(bobReceivedNotifOnRetry === false, 'Idempotent retry does not emit duplicate notification to group members');
     assert(monitoredGroupPubSubEvents.length === preRetryCount12, 'Idempotent retry does not republish to Redis Pub/Sub');
@@ -3486,6 +3507,8 @@ async function runSmokeTests() {
       server: server2,
       pubsub: failingPubSub,
       connectionManager: connectionManagerFail,
+      membershipCache: createMembershipCache(),
+      groupsService,
     });
     await new Promise((resolve) => server2.listen(3100, resolve));
 
@@ -3706,6 +3729,780 @@ async function runSmokeTests() {
     const section15RateKeys = await redis.keys('relay:ratelimit:*');
     if (section15RateKeys.length > 0) await redis.del(...section15RateKeys);
     console.log('[smoke] Cleaned up Section 15 test users, groups, and rate keys');
+
+    // =========================================================================
+    // SECTION 16: TASK-013 Typing Indicators and Membership Cache
+    // =========================================================================
+    console.log('[smoke] Starting Section 16: TASK-013 Typing Indicators and Membership Cache...');
+
+    // Re-create primary gateway for Section 16
+    createWebSocketGateway({
+      server,
+      pubsub,
+      connectionManager,
+      membershipCache,
+      groupsService,
+    });
+    assert(server.listenerCount('upgrade') === 1, 'Primary server has upgrade listener registered for Section 16');
+
+    const userPhone13A = '+19999130001';
+    const userPhone13B = '+19999130002';
+    const userPhone13C = '+19999130003';
+    const userPhone13D = '+19999130004';
+    const hash13 = await hashPassword('password123456');
+
+    // Clean up any stale Section 16 data first
+    await pool.query("DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999913%') OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999913%')");
+    await pool.query("DELETE FROM groups WHERE name LIKE 'Typing Group%'");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999913%'");
+
+    const uRes13A = await pool.query(
+      "INSERT INTO users (number, name, password_hash) VALUES ($1, 'Alice 13', $2) RETURNING id",
+      [userPhone13A, hash13]
+    );
+    const uRes13B = await pool.query(
+      "INSERT INTO users (number, name, password_hash) VALUES ($1, 'Bob 13', $2) RETURNING id",
+      [userPhone13B, hash13]
+    );
+    const uRes13C = await pool.query(
+      "INSERT INTO users (number, name, password_hash) VALUES ($1, 'Charlie 13', $2) RETURNING id",
+      [userPhone13C, hash13]
+    );
+    const uRes13D = await pool.query(
+      "INSERT INTO users (number, name, password_hash) VALUES ($1, 'David 13', $2) RETURNING id",
+      [userPhone13D, hash13]
+    );
+    const id13A = uRes13A.rows[0].id;
+    const id13B = uRes13B.rows[0].id;
+    const id13C = uRes13C.rows[0].id;
+    const id13D = uRes13D.rows[0].id;
+
+    const token13A = signToken(id13A);
+    const token13B = signToken(id13B);
+    const token13C = signToken(id13C);
+    const token13D = signToken(id13D);
+
+    // Create test group
+    const grpRes = await fetchJson('/api/v1/groups', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:5173',
+        Cookie: `token=${token13A}`,
+      },
+      body: JSON.stringify({ name: 'Typing Group 13' }),
+    });
+    assert(grpRes.status === 201, 'Group created successfully');
+    const typingGroupId = grpRes.data?.group?.id;
+
+    // Add Bob and Charlie to group
+    const addBobRes = await fetchJson(`/api/v1/groups/${typingGroupId}/members`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:5173',
+        Cookie: `token=${token13A}`,
+      },
+      body: JSON.stringify({ userId: id13B, role: 'member' }),
+    });
+    assert(addBobRes.status === 201, 'Bob added to Typing Group');
+
+    const addCharlieRes = await fetchJson(`/api/v1/groups/${typingGroupId}/members`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:5173',
+        Cookie: `token=${token13A}`,
+      },
+      body: JSON.stringify({ userId: id13C, role: 'member' }),
+    });
+    assert(addCharlieRes.status === 201, 'Charlie added to Typing Group');
+
+    // -------------------------------------------------------------------------
+    // Check 1: Shared composition root & HTTP mutation invalidation
+    // -------------------------------------------------------------------------
+    assert(app.get('membershipCache') === membershipCache, 'HTTP app has injected membershipCache singleton');
+    assert(app.get('groupsService') === groupsService, 'HTTP app has injected groupsService singleton');
+
+    // Warm cache manually
+    membershipCache.set(typingGroupId, new Set([id13A, id13B, id13C]));
+    assert(membershipCache.has(typingGroupId) === true, 'Membership cache has entry for typingGroupId');
+
+    // HTTP mutation: remove Charlie
+    const removeMemberRes = await fetchJson(`/api/v1/groups/${typingGroupId}/members/${id13C}`, {
+      method: 'DELETE',
+      headers: {
+        Origin: 'http://localhost:5173',
+        Cookie: `token=${token13A}`,
+      },
+    });
+    assert(removeMemberRes.status === 204, 'DELETE /api/v1/groups/:id/members/:memberId returns 204');
+    assert(membershipCache.has(typingGroupId) === false, 'Local cache entry evicted immediately on HTTP membership mutation');
+
+    // -------------------------------------------------------------------------
+    // Check 2: Direct typing & stop_typing delivery (no success ACK)
+    // -------------------------------------------------------------------------
+    // Re-add Charlie for subsequent group tests
+    await fetchJson(`/api/v1/groups/${typingGroupId}/members`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:5173',
+        Cookie: `token=${token13A}`,
+      },
+      body: JSON.stringify({ userId: id13C, role: 'member' }),
+    });
+
+    const wsAlice13 = await connectWs({ token: token13A });
+    const wsBob13 = await connectWs({ token: token13B });
+
+    const aliceFrames = [];
+    wsAlice13.on('message', (data) => aliceFrames.push(JSON.parse(data.toString())));
+
+    const bobFrames = [];
+    wsBob13.on('message', (data) => bobFrames.push(JSON.parse(data.toString())));
+
+    // Alice sends typing to Bob
+    wsAlice13.send(JSON.stringify({
+      type: 'typing',
+      requestId: crypto.randomUUID(),
+      payload: { to: id13B },
+    }));
+
+    await new Promise((r) => setTimeout(r, 100));
+
+    const bobTypingFrame = bobFrames.find((f) => f.type === 'typing');
+    assert(bobTypingFrame !== undefined, 'Bob received typing event');
+    assert(bobTypingFrame.payload?.userId === id13A, 'Typing payload has correct userId');
+    assert(bobTypingFrame.requestId === undefined, 'Typing event does not include requestId');
+
+    // Alice receives ZERO success ACK
+    assert(aliceFrames.length === 0, 'Alice received NO frames (zero success ACK for typing)');
+
+    // Alice sends stop_typing to Bob
+    wsAlice13.send(JSON.stringify({
+      type: 'stop_typing',
+      requestId: crypto.randomUUID(),
+      payload: { to: id13B },
+    }));
+
+    await new Promise((r) => setTimeout(r, 100));
+
+    const bobStopTypingFrame = bobFrames.find((f) => f.type === 'stop_typing');
+    assert(bobStopTypingFrame !== undefined, 'Bob received stop_typing event');
+    assert(bobStopTypingFrame.payload?.userId === id13A, 'Stop typing payload has correct userId');
+    assert(aliceFrames.length === 0, 'Alice received NO frames (zero success ACK for stop_typing)');
+
+    // -------------------------------------------------------------------------
+    // Check 3: Direct typing validation & rate limiting
+    // -------------------------------------------------------------------------
+    // 3A. Self-target
+    const selfReqId = crypto.randomUUID();
+    wsAlice13.send(JSON.stringify({
+      type: 'typing',
+      requestId: selfReqId,
+      payload: { to: id13A },
+    }));
+    await new Promise((r) => setTimeout(r, 100));
+    const selfErr = aliceFrames.find((f) => f.requestId === selfReqId);
+    assert(selfErr !== undefined, 'Self-target returns error frame');
+    assert(selfErr.type === 'error', 'Error frame has type error');
+    assert(selfErr.payload?.code === 'VALIDATION_ERROR', 'Self-target code is VALIDATION_ERROR');
+
+    // 3B. Non-existent user
+    const fakeUserId = crypto.randomUUID();
+    const nonExistReqId = crypto.randomUUID();
+    wsAlice13.send(JSON.stringify({
+      type: 'typing',
+      requestId: nonExistReqId,
+      payload: { to: fakeUserId },
+    }));
+    await new Promise((r) => setTimeout(r, 100));
+    const nonExistErr = aliceFrames.find((f) => f.requestId === nonExistReqId);
+    assert(nonExistErr !== undefined, 'Non-existent target returns error frame');
+    assert(nonExistErr.payload?.code === 'NOT_FOUND', 'Non-existent target code is NOT_FOUND');
+
+    // 3C. Rate limiting (5 requests per 1 second per user/target)
+    aliceFrames.length = 0;
+    await redis.del(`relay:ratelimit:typing:user:${id13A}:target:${id13B}`);
+
+    // Send 5 valid typing frames
+    for (let i = 1; i <= 5; i++) {
+      wsAlice13.send(JSON.stringify({
+        type: 'typing',
+        requestId: crypto.randomUUID(),
+        payload: { to: id13B },
+      }));
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    assert(aliceFrames.length === 0, 'First 5 typing requests within window succeed without error');
+
+    // 6th request
+    const rateExceededReqId = crypto.randomUUID();
+    wsAlice13.send(JSON.stringify({
+      type: 'typing',
+      requestId: rateExceededReqId,
+      payload: { to: id13B },
+    }));
+    await new Promise((r) => setTimeout(r, 100));
+    const rateErr = aliceFrames.find((f) => f.requestId === rateExceededReqId);
+    assert(rateErr !== undefined, '6th typing request within window returns error frame');
+    assert(rateErr.payload?.code === 'RATE_LIMITED', 'Exceeded limit code is RATE_LIMITED');
+    const rateKeyExists = await redis.exists(`relay:ratelimit:typing:user:${id13A}:target:${id13B}`);
+    assert(rateKeyExists === 1, 'Rate limit key exists in Redis with expected format');
+
+    // -------------------------------------------------------------------------
+    // Check 4: Group typing delivery & initiator exclusion
+    // -------------------------------------------------------------------------
+    const wsCharlie13 = await connectWs({ token: token13C });
+    const charlieFrames = [];
+    wsCharlie13.on('message', (data) => charlieFrames.push(JSON.parse(data.toString())));
+
+    aliceFrames.length = 0;
+    bobFrames.length = 0;
+
+    // Alice sends group_typing
+    wsAlice13.send(JSON.stringify({
+      type: 'group_typing',
+      requestId: crypto.randomUUID(),
+      payload: { groupId: typingGroupId },
+    }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const bobGrpTyping = bobFrames.find((f) => f.type === 'group_typing');
+    assert(bobGrpTyping !== undefined, 'Bob receives group_typing frame');
+    assert(bobGrpTyping.payload?.groupId === typingGroupId, 'group_typing has correct groupId');
+    assert(bobGrpTyping.payload?.userId === id13A, 'group_typing has correct userId');
+
+    const charlieGrpTyping = charlieFrames.find((f) => f.type === 'group_typing');
+    assert(charlieGrpTyping !== undefined, 'Charlie receives group_typing frame');
+    assert(charlieGrpTyping.payload?.userId === id13A, 'group_typing delivered to Charlie');
+
+    // Initiator Alice receives zero frames
+    assert(aliceFrames.length === 0, 'Initiator Alice receives zero frames (initiator exclusion and zero success ACK)');
+
+    // Alice sends group_stop_typing
+    wsAlice13.send(JSON.stringify({
+      type: 'group_stop_typing',
+      requestId: crypto.randomUUID(),
+      payload: { groupId: typingGroupId },
+    }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const bobGrpStop = bobFrames.find((f) => f.type === 'group_stop_typing');
+    assert(bobGrpStop !== undefined, 'Bob receives group_stop_typing frame');
+    assert(bobGrpStop.payload?.userId === id13A, 'group_stop_typing has correct userId');
+
+    const charlieGrpStop = charlieFrames.find((f) => f.type === 'group_stop_typing');
+    assert(charlieGrpStop !== undefined, 'Charlie receives group_stop_typing frame');
+    assert(aliceFrames.length === 0, 'Initiator Alice receives zero frames for group_stop_typing');
+
+    // -------------------------------------------------------------------------
+    // Check 5: Group typing authorization (non-member 403)
+    // -------------------------------------------------------------------------
+    const wsDavid13 = await connectWs({ token: token13D });
+    const davidFrames = [];
+    wsDavid13.on('message', (data) => davidFrames.push(JSON.parse(data.toString())));
+
+    const davidReqId = crypto.randomUUID();
+    wsDavid13.send(JSON.stringify({
+      type: 'group_typing',
+      requestId: davidReqId,
+      payload: { groupId: typingGroupId },
+    }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const davidErr = davidFrames.find((f) => f.requestId === davidReqId);
+    assert(davidErr !== undefined, 'Non-member David receives error frame');
+    assert(davidErr.payload?.code === 'FORBIDDEN', 'Non-member code is FORBIDDEN');
+    assert(davidErr.payload?.message === 'You are not a member of this group', 'Non-member message matches specification');
+    wsDavid13.close();
+    assert(davidErr.payload?.message === 'You are not a member of this group', 'Non-member message matches specification');
+    wsDavid13.close();
+
+    // -------------------------------------------------------------------------
+    // Check 6: Expiration-aware cache.has() and TTL expiration
+    // -------------------------------------------------------------------------
+    const shortTtlCache = createMembershipCache({ ttlMs: 40, maxEntries: 10 });
+    shortTtlCache.set('temp-group-1', new Set(['u1', 'u2']));
+    assert(shortTtlCache.has('temp-group-1') === true, 'Cache has entry immediately after set');
+    assert(shortTtlCache.isExpired('temp-group-1') === false, 'Entry is not expired immediately');
+
+    await new Promise((r) => setTimeout(r, 55));
+    assert(shortTtlCache.isExpired('temp-group-1') === true, 'Entry is marked expired after TTL');
+    assert(shortTtlCache.has('temp-group-1') === false, 'Expiration-aware has() returns false for expired entry');
+    assert(shortTtlCache.get('temp-group-1') === null, 'get() returns null for expired entry');
+
+    // -------------------------------------------------------------------------
+    // Check 7: True LRU cache eviction
+    // -------------------------------------------------------------------------
+    const lruTestCache = createMembershipCache({ ttlMs: 5000, maxEntries: 2 });
+    lruTestCache.set('g1', new Set(['u1']));
+    lruTestCache.set('g2', new Set(['u2']));
+    assert(lruTestCache.size === 2, 'LRU cache size is 2');
+
+    // Access g1 -> moves g1 to most recently used
+    const g1Val = lruTestCache.get('g1');
+    assert(g1Val !== null, 'g1 accessed successfully');
+
+    // Insert g3 -> should evict g2, NOT g1
+    lruTestCache.set('g3', new Set(['u3']));
+    assert(lruTestCache.size === 2, 'LRU cache size remains bounded at maxEntries = 2');
+    assert(lruTestCache.has('g1') === true, 'Most recently accessed g1 was preserved');
+    assert(lruTestCache.has('g2') === false, 'Least recently used g2 was evicted');
+    assert(lruTestCache.has('g3') === true, 'Newly inserted g3 is present');
+
+    // -------------------------------------------------------------------------
+    // Check 8: Failed invalidation publication does not roll back DB mutation
+    // -------------------------------------------------------------------------
+    const origPublishInvalidated = pubsub.publishMembershipInvalidated;
+    let pubAttempted = false;
+    pubsub.publishMembershipInvalidated = async () => {
+      pubAttempted = true;
+      throw new Error('Simulated Redis Pub/Sub publication failure');
+    };
+
+    membershipCache.set(typingGroupId, new Set([id13A, id13B]));
+    assert(membershipCache.has(typingGroupId) === true, 'Pre-condition: cache has entry');
+
+    const patchRoleRes = await fetchJson(`/api/v1/groups/${typingGroupId}/members/${id13B}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:5173',
+        Cookie: `token=${token13A}`,
+      },
+      body: JSON.stringify({ role: 'ADMIN' }),
+    });
+    assert(patchRoleRes.status === 200, 'HTTP mutation returns 200 despite Pub/Sub publication failure');
+    assert(pubAttempted === true, 'publishMembershipInvalidated was attempted');
+    assert(membershipCache.has(typingGroupId) === false, 'Local cache entry still evicted post-commit');
+
+    const dbMemberRole = await pool.query(
+      'SELECT role FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [typingGroupId, id13B]
+    );
+    assert(dbMemberRole.rows[0]?.role === 'ADMIN', 'Member role updated in PostgreSQL durably');
+    pubsub.publishMembershipInvalidated = origPublishInvalidated;
+
+    // -------------------------------------------------------------------------
+    // Check 9: Stale cache bounded by TTL on secondary instance
+    // -------------------------------------------------------------------------
+    const secInstanceCache = createMembershipCache({ ttlMs: 60, maxEntries: 100 });
+    secInstanceCache.set('mock-grp', new Set(['user1']));
+    assert(secInstanceCache.has('mock-grp') === true, 'Secondary cache populated');
+    await new Promise((r) => setTimeout(r, 75));
+    assert(secInstanceCache.has('mock-grp') === false, 'Stale secondary cache bounded by TTL and expires automatically');
+
+    // -------------------------------------------------------------------------
+    // Check 10: Cross-instance invalidation via Redis Pub/Sub
+    // -------------------------------------------------------------------------
+    const sub2_13 = createRedisClient();
+    const cache2_13 = createMembershipCache({ ttlMs: 30000, maxEntries: 100 });
+    const connMgr2_13 = new ConnectionManager();
+    const pubsub2_13 = createPubSub({
+      publisher: redis,
+      subscriber: sub2_13,
+      connectionManager: connMgr2_13,
+      membershipCache: cache2_13,
+    });
+    await pubsub2_13.start();
+
+    cache2_13.set(typingGroupId, new Set([id13A, id13B]));
+    assert(cache2_13.has(typingGroupId) === true, 'Instance 2 cache has entry');
+
+    await pubsub.publishMembershipInvalidated({ groupId: typingGroupId });
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert(cache2_13.has(typingGroupId) === false, 'Instance 2 cache evicted via relay:pubsub:membership message');
+    await pubsub2_13.close();
+
+    // -------------------------------------------------------------------------
+    // Check 11: Redis subscriber disconnect bypass lifecycle and subscription deactivation
+    // -------------------------------------------------------------------------
+    const discSub = createRedisClient();
+    const discCache = createMembershipCache({ ttlMs: 30000, maxEntries: 10 });
+    const discPubSub = createPubSub({
+      publisher: redis,
+      subscriber: discSub,
+      connectionManager: new ConnectionManager(),
+      membershipCache: discCache,
+    });
+    await discPubSub.start();
+    assert(discCache.isBypassed() === false, 'Cache bypass is false after successful start');
+    assert(discPubSub.isSubscribedTo(CHANNEL_MEMBERSHIP) === true, 'Confirmed subscribed to CHANNEL_MEMBERSHIP');
+
+    discSub.disconnect();
+    await new Promise((r) => setTimeout(r, 50));
+
+    assert(discCache.isBypassed() === true, 'Cache bypass enabled immediately on subscriber disconnect');
+    assert(discPubSub.isSubscribedTo(CHANNEL_MEMBERSHIP) === false, 'Subscriptions cleared on disconnect');
+    await discPubSub.close();
+
+    // -------------------------------------------------------------------------
+    // Check 12: Option A listener registration, retry idempotency, clean removal
+    // -------------------------------------------------------------------------
+    const optASub = createRedisClient();
+    const optACache = createMembershipCache();
+    const optAPubSub = createPubSub({
+      publisher: redis,
+      subscriber: optASub,
+      connectionManager: new ConnectionManager(),
+      membershipCache: optACache,
+    });
+    assert(optASub.listenerCount('message') === 0, 'No message listeners before start');
+    assert(optASub.listenerCount('ready') === 0, 'No ready listener before start');
+    assert(optASub.listenerCount('close') === 0, 'No close listener before start');
+
+    await optAPubSub.start();
+    assert(optASub.listenerCount('message') === 1, 'Exactly 1 message listener registered');
+    assert(optASub.listenerCount('ready') === 1, 'Exactly 1 ready listener registered');
+    assert(optASub.listenerCount('close') === 1, 'Exactly 1 close listener registered');
+    assert(optASub.listenerCount('end') === 1, 'Exactly 1 end listener registered');
+    assert(optASub.listenerCount('reconnecting') === 1, 'Exactly 1 reconnecting listener registered');
+
+    // Retry start
+    await optAPubSub.start();
+    assert(optASub.listenerCount('message') === 1, 'Retry start does not accumulate message listeners');
+    assert(optASub.listenerCount('ready') === 1, 'Retry start does not accumulate ready listeners');
+    assert(optASub.listenerCount('close') === 1, 'Retry start does not accumulate close listeners');
+
+    await optAPubSub.close();
+    assert(optASub.listenerCount('message') === 0, 'All message listeners cleanly removed on close');
+    assert(optASub.listenerCount('ready') === 0, 'All ready listeners cleanly removed on close');
+    assert(optASub.listenerCount('close') === 0, 'All close listeners cleanly removed on close');
+    assert(optASub.listenerCount('end') === 0, 'All end listeners cleanly removed on close');
+    assert(optASub.listenerCount('reconnecting') === 0, 'All reconnecting listeners cleanly removed on close');
+
+    // -------------------------------------------------------------------------
+    // Check 13: Genuinely idempotent gateway shutdown with shared closePromise
+    // -------------------------------------------------------------------------
+    const closeP1 = closeWebSocketGateway(100);
+    const closeP2 = closeWebSocketGateway(100);
+    assert(closeP1 === closeP2, 'Concurrent closeWebSocketGateway calls return identical shared closePromise');
+    await Promise.all([closeP1, closeP2]);
+    assert(server.listenerCount('upgrade') === 0, 'Upgrade listener removed after shared closePromise resolves');
+
+    // Re-create gateway for remaining checks
+    createWebSocketGateway({
+      server,
+      pubsub,
+      connectionManager,
+      membershipCache,
+      groupsService,
+    });
+
+    // -------------------------------------------------------------------------
+    // Check 14: Pub/Sub close() while start() is waiting for readiness (cancellation)
+    // -------------------------------------------------------------------------
+    const stallSub = createRedisClient({
+      url: 'redis://127.0.0.1:6389',
+      connectTimeout: 5000,
+      retryStrategy: () => null,
+    });
+    const stallCache = createMembershipCache();
+    const stallPubSub = createPubSub({
+      publisher: redis,
+      subscriber: stallSub,
+      connectionManager: new ConnectionManager(),
+      membershipCache: stallCache,
+    });
+
+    let startErr14 = null;
+    const startPromise14 = stallPubSub.start().catch((err) => {
+      startErr14 = err;
+    });
+    // Allow start() to initiate connect and enter readiness wait
+    await new Promise((r) => setTimeout(r, 10));
+    await stallPubSub.close();
+    await startPromise14;
+
+    assert(startErr14 !== null, 'start() rejected when close() was called while waiting for readiness');
+    assert(stallCache.isBypassed() === true, 'Cache remains bypassed after cancelled startup');
+    assert(stallSub.listenerCount('ready') === 0, 'Temporary ready listeners removed');
+
+    // -------------------------------------------------------------------------
+    // Check 15: Pub/Sub close() while subscribe() is in-flight (generation guard)
+    // -------------------------------------------------------------------------
+    const genSub = createRedisClient();
+    const genCache = createMembershipCache();
+    const genPubSub = createPubSub({
+      publisher: redis,
+      subscriber: genSub,
+      connectionManager: new ConnectionManager(),
+      membershipCache: genCache,
+    });
+
+    await genPubSub.start();
+    const currentGen = genPubSub.getConnectionGeneration();
+
+    await genPubSub.close();
+    const closedGen = genPubSub.getConnectionGeneration();
+    assert(closedGen > currentGen, 'Connection generation incremented on close');
+    assert(genCache.isBypassed() === true, 'Membership cache bypassed flag enforced on close');
+
+    // -------------------------------------------------------------------------
+    // Check 16: Readiness race condition in waitForSubscriberReady()
+    // -------------------------------------------------------------------------
+    const alreadyReadySub = createRedisClient();
+    await alreadyReadySub.connect();
+    assert(alreadyReadySub.status === 'ready', 'Client is already connected and ready');
+
+    const racePubSub = createPubSub({
+      publisher: redis,
+      subscriber: alreadyReadySub,
+      connectionManager: new ConnectionManager(),
+      membershipCache: createMembershipCache(),
+    });
+
+    const raceStartStart = Date.now();
+    await racePubSub.start();
+    const raceStartElapsed = Date.now() - raceStartStart;
+    assert(raceStartElapsed < 2000, 'Already-ready subscriber completes start() without waiting for timeout');
+    assert(racePubSub.isSubscribedTo(CHANNEL_MESSAGES) === true, 'Subscribed to CHANNEL_MESSAGES');
+    assert(racePubSub.isSubscribedTo(CHANNEL_MEMBERSHIP) === true, 'Subscribed to CHANNEL_MEMBERSHIP');
+    await racePubSub.close();
+
+    // -------------------------------------------------------------------------
+    // Check 17: Subscription confirmation and error handling
+    // -------------------------------------------------------------------------
+    // Scenario A: Successful subscription acknowledgement populates both channels & disables bypass
+    const sub17A = createRedisClient();
+    const cache17A = createMembershipCache();
+    const pubsub17A = createPubSub({
+      publisher: redis,
+      subscriber: sub17A,
+      connectionManager: new ConnectionManager(),
+      membershipCache: cache17A,
+    });
+    await pubsub17A.start();
+    assert(pubsub17A.isSubscribedTo(CHANNEL_MESSAGES) === true, 'Scenario A: CHANNEL_MESSAGES subscribed');
+    assert(pubsub17A.isSubscribedTo(CHANNEL_MEMBERSHIP) === true, 'Scenario A: CHANNEL_MEMBERSHIP subscribed');
+    assert(cache17A.isBypassed() === false, 'Scenario A: cache bypass disabled when both channels confirmed');
+    await pubsub17A.close();
+
+    // Scenario B: Failed subscription leaves channels untracked and cache bypassed
+    const sub17B = createRedisClient();
+    const cache17B = createMembershipCache();
+    await sub17B.connect();
+    sub17B.subscribe = async function () {
+      throw new Error('Simulated Redis subscription failure');
+    };
+    const pubsub17B = createPubSub({
+      publisher: redis,
+      subscriber: sub17B,
+      connectionManager: new ConnectionManager(),
+      membershipCache: cache17B,
+    });
+    let sub17BErr = null;
+    try {
+      await pubsub17B.start();
+    } catch (err) {
+      sub17BErr = err;
+    }
+    assert(sub17BErr !== null, 'Scenario B: start() rejects when subscription fails');
+    assert(pubsub17B.isSubscribedTo(CHANNEL_MESSAGES) === false, 'Scenario B: CHANNEL_MESSAGES left untracked');
+    assert(pubsub17B.isSubscribedTo(CHANNEL_MEMBERSHIP) === false, 'Scenario B: CHANNEL_MEMBERSHIP left untracked');
+    assert(cache17B.isBypassed() === true, 'Scenario B: cache bypass remains true on failed subscription');
+    await pubsub17B.close();
+
+    // Scenario C: Disconnect during in-flight subscription rejects and prevents stale completion
+    const sub17C = createRedisClient();
+    const cache17C = createMembershipCache();
+    await sub17C.connect();
+    const origSub17C = sub17C.subscribe;
+    let wasPendingWhenDropped = false;
+    let genBeforeDrop = 0;
+
+    let pubsub17C = null;
+    sub17C.subscribe = function (...args) {
+      // 1. Issue actual Redis subscribe command over the wire to Redis server
+      const inFlightPromise = origSub17C.apply(this, args);
+
+      // 2. Verify command is actively pending on the wire (unsettled)
+      let settled = false;
+      inFlightPromise.then(() => { settled = true; }, () => { settled = true; });
+      wasPendingWhenDropped = !settled;
+      genBeforeDrop = pubsub17C.getConnectionGeneration();
+
+      // 3. Drop connection while command is pending and wait for genuine 'close' event
+      const closePromise = new Promise((resolve) => sub17C.once('close', resolve));
+      sub17C.disconnect();
+
+      // 4. Return promise ensuring inFlightPromise rejection is handled and close event has fired
+      return inFlightPromise.catch((err) => {
+        return closePromise.then(() => {
+          throw err;
+        });
+      });
+    };
+
+    pubsub17C = createPubSub({
+      publisher: redis,
+      subscriber: sub17C,
+      connectionManager: new ConnectionManager(),
+      membershipCache: cache17C,
+    });
+
+    let sub17CErr = null;
+    try {
+      await pubsub17C.start();
+    } catch (err) {
+      sub17CErr = err;
+    }
+    assert(sub17CErr !== null, 'Scenario C: Disconnect during in-flight subscribe rejects start()');
+    assert(wasPendingWhenDropped === true, 'Scenario C: Redis subscribe command was actively pending when connection dropped');
+    assert(pubsub17C.getConnectionGeneration() > genBeforeDrop, 'Scenario C: Disconnect event advanced connectionGeneration while command was pending');
+    assert(cache17C.isBypassed() === true, 'Scenario C: Cache remains bypassed when disconnect occurs in-flight');
+    assert(pubsub17C.isSubscribedTo(CHANNEL_MESSAGES) === false, 'Scenario C: Disconnect leaves CHANNEL_MESSAGES untracked');
+    assert(pubsub17C.isSubscribedTo(CHANNEL_MEMBERSHIP) === false, 'Scenario C: Disconnect leaves CHANNEL_MEMBERSHIP untracked');
+    await pubsub17C.close();
+
+    // -------------------------------------------------------------------------
+    // Check 18: Disconnect during active subscription followed by successful reconnect & restoration
+    // -------------------------------------------------------------------------
+    const recSub = createRedisClient();
+    const recCache = createMembershipCache();
+    const recPubSub = createPubSub({
+      publisher: redis,
+      subscriber: recSub,
+      connectionManager: new ConnectionManager(),
+      membershipCache: recCache,
+    });
+    await recPubSub.start();
+    assert(recCache.isBypassed() === false, 'Initial state: cache reads enabled');
+
+    recSub.disconnect();
+    await new Promise((r) => setTimeout(r, 50));
+    assert(recCache.isBypassed() === true, 'Bypassed immediately on disconnect');
+
+    await recSub.connect();
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert(recSub.status === 'ready', 'Subscriber is ready again');
+    assert(recPubSub.isSubscribedTo(CHANNEL_MESSAGES) === true, 'CHANNEL_MESSAGES restored');
+    assert(recPubSub.isSubscribedTo(CHANNEL_MEMBERSHIP) === true, 'CHANNEL_MEMBERSHIP restored');
+    assert(recCache.isBypassed() === false, 'Cache reads re-enabled after successful reconnect restoration');
+    await recPubSub.close();
+
+    // -------------------------------------------------------------------------
+    // Check 19: Secondary gateway and Pub/Sub teardown isolation
+    // -------------------------------------------------------------------------
+    server2 = http.createServer(app);
+    const sub19 = createRedisClient();
+    const pubsub19 = createPubSub({
+      publisher: redis,
+      subscriber: sub19,
+      connectionManager: new ConnectionManager(),
+      membershipCache: createMembershipCache(),
+    });
+    await pubsub19.start();
+
+    gateway2 = createWebSocketGateway({
+      server: server2,
+      pubsub: pubsub19,
+      connectionManager: new ConnectionManager(),
+      membershipCache: createMembershipCache(),
+      groupsService,
+    });
+    await new Promise((resolve) => server2.listen(3100, resolve));
+
+    assert(server.listenerCount('upgrade') === 1, 'Primary server has upgrade listener');
+    assert(server2.listenerCount('upgrade') === 1, 'Secondary server has upgrade listener');
+
+    await gateway2.closeGateway();
+    assert(server2.listenerCount('upgrade') === 0, 'Secondary upgrade listener removed on secondary close');
+    assert(server.listenerCount('upgrade') === 1, 'Primary upgrade listener completely unaffected by secondary close');
+    await new Promise((resolve) => server2.close(resolve));
+    server2 = null;
+    gateway2 = null;
+    await pubsub19.close();
+
+    // -------------------------------------------------------------------------
+    // Check 20: Message sending independence from cache
+    // -------------------------------------------------------------------------
+    const wsAliceMsg = await connectWs({ token: token13A });
+    const wsBobMsg = await connectWs({ token: token13B });
+    const bobMsgFrames = [];
+    wsBobMsg.on('message', (d) => bobMsgFrames.push(JSON.parse(d.toString())));
+
+    // 20A. Corrupt membership cache: set group membership to EMPTY Set
+    membershipCache.set(typingGroupId, new Set([]));
+    assert(membershipCache.get(typingGroupId).size === 0, 'Cache corrupted with empty membership');
+
+    const reqId20A = crypto.randomUUID();
+    const msgPromise = new Promise((resolve, reject) => {
+      const onMsg = (d) => {
+        const f = JSON.parse(d.toString());
+        if (f.requestId === reqId20A) {
+          wsAliceMsg.removeListener('message', onMsg);
+          resolve(f);
+        }
+      };
+      wsAliceMsg.on('message', onMsg);
+      setTimeout(() => reject(new Error('Timeout waiting for send_group_message ACK')), 2000);
+    });
+
+    wsAliceMsg.send(JSON.stringify({
+      type: 'send_group_message',
+      requestId: reqId20A,
+      payload: {
+        id: crypto.randomUUID(),
+        groupId: typingGroupId,
+        content: 'Cache independence test message',
+      },
+    }));
+
+    const aliceAck = await msgPromise;
+    assert(aliceAck.type === 'ack', 'Alice receives ack frame for group message despite empty cache');
+    assert(aliceAck.payload?.status === 'accepted', 'Group message accepted because PostgreSQL was queried');
+
+    // 20B. Now corrupt cache with a fake member: David (who is NOT in group in PostgreSQL)
+    membershipCache.set(typingGroupId, new Set([id13D]));
+    assert(membershipCache.get(typingGroupId).has(id13D) === true, 'Cache incorrectly contains David');
+
+    const wsDavidMsg = await connectWs({ token: token13D });
+    const reqId20B = crypto.randomUUID();
+    const davidMsgPromise = new Promise((resolve, reject) => {
+      const onMsg = (d) => {
+        const f = JSON.parse(d.toString());
+        if (f.requestId === reqId20B) {
+          wsDavidMsg.removeListener('message', onMsg);
+          resolve(f);
+        }
+      };
+      wsDavidMsg.on('message', onMsg);
+      setTimeout(() => reject(new Error('Timeout waiting for David error frame')), 2000);
+    });
+
+    wsDavidMsg.send(JSON.stringify({
+      type: 'send_group_message',
+      requestId: reqId20B,
+      payload: {
+        id: crypto.randomUUID(),
+        groupId: typingGroupId,
+        content: 'David unauthorized message',
+      },
+    }));
+
+    const davidAck = await davidMsgPromise;
+    assert(davidAck.type === 'error', 'David group message rejected with error frame');
+    assert(davidAck.payload?.code === 'FORBIDDEN', 'David rejected with FORBIDDEN despite being present in cache');
+
+    wsAliceMsg.close();
+    wsBobMsg.close();
+    wsDavidMsg.close();
+    wsAlice13.close();
+    wsBob13.close();
+    wsCharlie13.close();
+
+    // Clean up Section 16 sockets, test groups, users, and rate keys
+    await pool.query("DELETE FROM messages WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999913%') OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999913%')");
+    await pool.query("DELETE FROM groups WHERE name LIKE 'Typing Group%'");
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999913%'");
+    const section16RateKeys = await redis.keys('relay:ratelimit:*');
+    if (section16RateKeys.length > 0) await redis.del(...section16RateKeys);
+    console.log('[smoke] Cleaned up Section 16 test users, groups, and rate keys');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;

@@ -12,12 +12,15 @@ import {
   formatWsError,
   sendMessagePayloadSchema,
   sendGroupMessagePayloadSchema,
+  directTypingPayloadSchema,
+  groupTypingPayloadSchema,
   formatWsAck,
 } from './validator.js';
 import { sendWsSafe } from './send.js';
 import { messagesService } from '../modules/messages/service.js';
-import { groupsService } from '../modules/groups/service.js';
 import { usersService } from '../modules/users/service.js';
+import { groupsRepository } from '../modules/groups/repository.js';
+import { pool } from '../config/db.js';
 import { AppError } from '../core/errors/appError.js';
 import { ERROR_CODES } from '../core/errors/errorCodes.js';
 
@@ -27,7 +30,6 @@ let wss = null;
 let isShuttingDown = false;
 let currentServer = null;
 let currentUpgradeHandler = null;
-let currentPubSub = null;
 let currentCloseGateway = null;
 
 /**
@@ -61,10 +63,23 @@ function rejectUpgrade(socket, statusCode, statusText, headers = {}) {
  */
 export function createWebSocketGateway({
   server,
-  pubsub = null,
+  pubsub,
   connectionManager: cm = connectionManager,
+  membershipCache,
+  groupsService,
 }) {
+  if (!pubsub) {
+    throw new Error('createWebSocketGateway requires an explicit pubsub instance');
+  }
+  if (!membershipCache) {
+    throw new Error('createWebSocketGateway requires an explicit membershipCache instance');
+  }
+  if (!groupsService) {
+    throw new Error('createWebSocketGateway requires an explicit groupsService instance');
+  }
+
   let isInstanceShuttingDown = false;
+  let closePromise = null;
 
   const isPrimary = !currentServer || currentServer === server;
 
@@ -73,7 +88,6 @@ export function createWebSocketGateway({
   }
   if (isPrimary) {
     currentServer = server;
-    currentPubSub = pubsub;
     isShuttingDown = false;
   }
 
@@ -432,25 +446,22 @@ export function createWebSocketGateway({
               }
             }
 
-            const activePubSub = pubsub || currentPubSub;
-            if (activePubSub) {
-              try {
-                await activePubSub.publishMessageCreated({
-                  recipientUserId: to,
-                  message: {
-                    id: message.id,
-                    from: message.senderId,
-                    name: ws.userName,
-                    content: message.content,
-                    createdAt: message.createdAt,
-                  },
-                });
-              } catch (pubErr) {
-                logger.error(
-                  { err: pubErr.message, messageId: message.id, recipientUserId: to },
-                  'Failed to publish message_created to Pub/Sub'
-                );
-              }
+            try {
+              await pubsub.publishMessageCreated({
+                recipientUserId: to,
+                message: {
+                  id: message.id,
+                  from: message.senderId,
+                  name: ws.userName,
+                  content: message.content,
+                  createdAt: message.createdAt,
+                },
+              });
+            } catch (pubErr) {
+              logger.error(
+                { err: pubErr.message, messageId: message.id, recipientUserId: to },
+                'Failed to publish message_created to Pub/Sub'
+              );
             }
           }
 
@@ -562,10 +573,9 @@ export function createWebSocketGateway({
 
           // 5. Publish to Redis Pub/Sub if not an idempotent duplicate
           if (!isDuplicate) {
-            const activePubSub = pubsub || currentPubSub;
-            if (activePubSub && recipientUserIds && recipientUserIds.length > 0) {
+            if (recipientUserIds && recipientUserIds.length > 0) {
               try {
-                await activePubSub.publishGroupMessageCreated({
+                await pubsub.publishGroupMessageCreated({
                   recipientUserIds,
                   message: {
                     id: message.id,
@@ -584,6 +594,209 @@ export function createWebSocketGateway({
                 );
               }
             }
+          }
+
+          return;
+        }
+
+        // Direct typing / stop_typing events
+        if (event.type === 'typing' || event.type === 'stop_typing') {
+          // 1. Validate payload
+          const payloadResult = directTypingPayloadSchema.safeParse(event.payload);
+          if (!payloadResult.success) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.VALIDATION_ERROR,
+                message: payloadResult.error.issues[0]?.message || 'Invalid typing payload',
+              })
+            );
+            return;
+          }
+
+          const { to } = payloadResult.data;
+
+          if (to === ws.userId) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.VALIDATION_ERROR,
+                message: 'Cannot send typing notification to yourself',
+              })
+            );
+            return;
+          }
+
+          // 2. Redis-backed user/target typing rate limit: 5 events per 1 second
+          const rateKey = `relay:ratelimit:typing:user:${ws.userId}:target:${to}`;
+          let rateCheck;
+          try {
+            rateCheck = await consumeRateLimit({
+              key: rateKey,
+              windowSeconds: 1,
+              maxRequests: 5,
+              dimensionName: 'typing_user_target',
+            });
+          } catch (err) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+                message: 'Rate limiting dependency unavailable',
+              })
+            );
+            return;
+          }
+
+          if (!rateCheck.allowed) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.RATE_LIMITED,
+                message: 'Rate limit exceeded. Please try again later.',
+              })
+            );
+            return;
+          }
+
+          // 3. Validate target user exists
+          const targetUser = await usersService.getById(to);
+          if (!targetUser) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.NOT_FOUND,
+                message: 'Recipient user not found',
+              })
+            );
+            return;
+          }
+
+          // 4. Forward transient notification (fire-and-forget: NO success ACK)
+          await pubsub.publishDirectTyping({
+            recipientUserId: to,
+            userId: ws.userId,
+            isTyping: event.type === 'typing',
+          });
+
+          return;
+        }
+
+        // Group typing / group_stop_typing events
+        if (event.type === 'group_typing' || event.type === 'group_stop_typing') {
+          // 1. Validate payload
+          const payloadResult = groupTypingPayloadSchema.safeParse(event.payload);
+          if (!payloadResult.success) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.VALIDATION_ERROR,
+                message: payloadResult.error.issues[0]?.message || 'Invalid group typing payload',
+              })
+            );
+            return;
+          }
+
+          const { groupId } = payloadResult.data;
+
+          // 2. Authorize membership: check local cache first, fallback to PostgreSQL on miss
+          let memberUserIds;
+          const cachedSet = membershipCache.get(groupId);
+          if (cachedSet) {
+            if (!cachedSet.has(ws.userId)) {
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: ERROR_CODES.FORBIDDEN,
+                  message: 'You are not a member of this group',
+                })
+              );
+              return;
+            }
+            memberUserIds = Array.from(cachedSet);
+          } else {
+            // Cache miss or bypass: query PostgreSQL directly
+            const rows = await groupsRepository.getGroupMemberUserIds(pool, groupId);
+            if (!rows || rows.length === 0) {
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: ERROR_CODES.NOT_FOUND,
+                  message: 'Group not found',
+                })
+              );
+              return;
+            }
+
+            if (!rows.includes(ws.userId)) {
+              sendWsSafe(
+                ws,
+                formatWsError({
+                  requestId: event.requestId,
+                  code: ERROR_CODES.FORBIDDEN,
+                  message: 'You are not a member of this group',
+                })
+              );
+              return;
+            }
+
+            membershipCache.set(groupId, rows);
+            memberUserIds = rows;
+          }
+
+          // 3. Redis-backed user/group typing rate limit: 5 events per 1 second
+          const rateKey = `relay:ratelimit:typing:user:${ws.userId}:group:${groupId}`;
+          let rateCheck;
+          try {
+            rateCheck = await consumeRateLimit({
+              key: rateKey,
+              windowSeconds: 1,
+              maxRequests: 5,
+              dimensionName: 'typing_user_group',
+            });
+          } catch (err) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+                message: 'Rate limiting dependency unavailable',
+              })
+            );
+            return;
+          }
+
+          if (!rateCheck.allowed) {
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: event.requestId,
+                code: ERROR_CODES.RATE_LIMITED,
+                message: 'Rate limit exceeded. Please try again later.',
+              })
+            );
+            return;
+          }
+
+          // 4. Exclude initiator from recipient notifications
+          const recipientUserIds = memberUserIds.filter((id) => id !== ws.userId);
+
+          // 5. Forward transient notification (fire-and-forget: NO success ACK)
+          if (recipientUserIds.length > 0) {
+            await pubsub.publishGroupTyping({
+              recipientUserIds,
+              groupId,
+              userId: ws.userId,
+              isTyping: event.type === 'group_typing',
+            });
           }
 
           return;
@@ -608,57 +821,64 @@ export function createWebSocketGateway({
   });
 
   const closeGatewayInstance = async (gracePeriodMs = 2000) => {
-    isInstanceShuttingDown = true;
-    if (isPrimary) {
-      isShuttingDown = true;
-    }
-    logger.info('Closing WebSocket gateway and active connections...');
-
-    const activeSockets = cm.getAllConnections();
-
-    // 1. Send close code 1001 to active sockets
-    for (const ws of activeSockets) {
-      try {
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          ws.close(1001, 'Server shutting down');
-        }
-      } catch {}
+    if (closePromise) {
+      return closePromise;
     }
 
-    // 2. Wait for a bounded grace period
-    const boundedGrace = Math.min(Math.max(100, gracePeriodMs), 3000);
-    await new Promise((resolve) => setTimeout(resolve, boundedGrace));
+    closePromise = (async () => {
+      isInstanceShuttingDown = true;
+      if (isPrimary) {
+        isShuttingDown = true;
+      }
+      logger.info('Closing WebSocket gateway and active connections...');
 
-    // 3. Terminate any remaining open sockets
-    for (const ws of activeSockets) {
-      if (ws.readyState !== WebSocket.CLOSED) {
+      const activeSockets = cm.getAllConnections();
+
+      // 1. Send close code 1001 to active sockets
+      for (const ws of activeSockets) {
         try {
-          ws.terminate();
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close(1001, 'Server shutting down');
+          }
         } catch {}
       }
-    }
 
-    // 4. Clear registry state
-    cm.clear();
+      // 2. Wait for a bounded grace period
+      const boundedGrace = Math.min(Math.max(100, gracePeriodMs), 3000);
+      await new Promise((resolve) => setTimeout(resolve, boundedGrace));
 
-    // 5. Close underlying WebSocket server
-    await new Promise((resolve) => {
-      localWss.close(() => resolve());
-    });
+      // 3. Terminate any remaining open sockets
+      for (const ws of activeSockets) {
+        if (ws.readyState !== WebSocket.CLOSED) {
+          try {
+            ws.terminate();
+          } catch {}
+        }
+      }
 
-    if (server && upgradeHandler) {
-      server.removeListener('upgrade', upgradeHandler);
-    }
+      // 4. Clear registry state
+      cm.clear();
 
-    if (isPrimary) {
-      currentCloseGateway = null;
-      currentPubSub = null;
-      wss = null;
-      currentServer = null;
-      currentUpgradeHandler = null;
-    }
+      // 5. Close underlying WebSocket server
+      await new Promise((resolve) => {
+        localWss.close(() => resolve());
+      });
 
-    logger.info('WebSocket gateway shutdown complete');
+      if (server && upgradeHandler) {
+        server.removeListener('upgrade', upgradeHandler);
+      }
+
+      if (isPrimary) {
+        currentCloseGateway = null;
+        wss = null;
+        currentServer = null;
+        currentUpgradeHandler = null;
+      }
+
+      logger.info('WebSocket gateway shutdown complete');
+    })();
+
+    return closePromise;
   };
 
   localWss.closeGateway = closeGatewayInstance;
@@ -669,16 +889,25 @@ export function createWebSocketGateway({
   return localWss;
 }
 
+let currentGatewayClosePromise = null;
+
 /**
  * Gracefully shuts down the current/default WebSocket gateway.
+ * Returns the shared in-flight close promise across concurrent callers.
  *
  * @param {number} [gracePeriodMs=2000] - Grace period before forcefully terminating sockets
  * @returns {Promise<void>}
  */
-export async function closeWebSocketGateway(gracePeriodMs = 2000) {
-  if (currentCloseGateway) {
-    await currentCloseGateway(gracePeriodMs);
-  } else {
-    connectionManager.clear();
+export function closeWebSocketGateway(gracePeriodMs = 2000) {
+  if (currentGatewayClosePromise) {
+    return currentGatewayClosePromise;
   }
+  if (currentCloseGateway) {
+    currentGatewayClosePromise = currentCloseGateway(gracePeriodMs).finally(() => {
+      currentGatewayClosePromise = null;
+    });
+    return currentGatewayClosePromise;
+  }
+  connectionManager.clear();
+  return Promise.resolve();
 }

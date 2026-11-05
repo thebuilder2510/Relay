@@ -1,5 +1,20 @@
-import { groupsService } from './service.js';
 import { toGroupHistoryPageDto } from './dtos.js';
+import { AppError } from '../../core/errors/appError.js';
+import { ERROR_CODES } from '../../core/errors/errorCodes.js';
+
+/**
+ * Retrieves the injected groupsService instance from Express app settings.
+ *
+ * @param {import('express').Request} req
+ * @returns {Object} groupsService instance
+ */
+function getGroupsService(req) {
+  const service = req.app.get('groupsService');
+  if (!service) {
+    throw new AppError(500, ERROR_CODES.INTERNAL_ERROR, 'groupsService is not initialized on Express app');
+  }
+  return service;
+}
 
 export const groupsController = {
   /**
@@ -7,7 +22,7 @@ export const groupsController = {
    * Create a new group and add initial members.
    */
   async createGroup(req, res) {
-    const result = await groupsService.createGroup({
+    const result = await getGroupsService(req).createGroup({
       name: req.body.name,
       memberIds: req.body.memberIds,
       createdBy: req.user.id,
@@ -20,7 +35,7 @@ export const groupsController = {
    * List groups where the caller is a member.
    */
   async listGroups(req, res) {
-    const result = await groupsService.listGroups(req.user.id);
+    const result = await getGroupsService(req).listGroups(req.user.id);
     return res.status(200).json(result);
   },
 
@@ -29,7 +44,7 @@ export const groupsController = {
    * Get details and member list for a group.
    */
   async getGroupDetails(req, res) {
-    const result = await groupsService.getGroupDetails({
+    const result = await getGroupsService(req).getGroupDetails({
       groupId: req.params.groupId,
       callerId: req.user.id,
     });
@@ -41,7 +56,7 @@ export const groupsController = {
    * Add a new member to an existing group.
    */
   async addMember(req, res) {
-    await groupsService.addMember({
+    await getGroupsService(req).addMember({
       groupId: req.params.groupId,
       callerId: req.user.id,
       targetUserId: req.body.userId,
@@ -54,7 +69,7 @@ export const groupsController = {
    * Remove a member from a group, or self-leave.
    */
   async removeMember(req, res) {
-    await groupsService.removeMember({
+    await getGroupsService(req).removeMember({
       groupId: req.params.groupId,
       callerId: req.user.id,
       targetUserId: req.params.userId,
@@ -67,7 +82,7 @@ export const groupsController = {
    * Change a member's role in a group.
    */
   async updateMemberRole(req, res) {
-    const result = await groupsService.updateMemberRole({
+    const result = await getGroupsService(req).updateMemberRole({
       groupId: req.params.groupId,
       callerId: req.user.id,
       targetUserId: req.params.userId,
@@ -81,7 +96,7 @@ export const groupsController = {
    * Explicitly delete a group and cascade delete its members and messages.
    */
   async deleteGroup(req, res) {
-    await groupsService.deleteGroup({
+    await getGroupsService(req).deleteGroup({
       groupId: req.params.groupId,
       callerId: req.user.id,
     });
@@ -93,7 +108,7 @@ export const groupsController = {
    * List group messages with keyset pagination.
    */
   async listGroupMessages(req, res) {
-    const result = await groupsService.getGroupHistory({
+    const result = await getGroupsService(req).getGroupHistory({
       groupId: req.params.groupId,
       callerId: req.user.id,
       limit: req.query.limit,

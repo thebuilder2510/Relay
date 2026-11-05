@@ -323,3 +323,176 @@ export function formatWsError({ requestId = null, code, message }) {
     },
   });
 }
+
+/**
+ * Strict validation schema for inbound typing and stop_typing payload.
+ */
+export const directTypingPayloadSchema = z
+  .object({
+    to: z
+      .string({ required_error: 'to is required' })
+      .uuid('to must be a valid UUID'),
+  })
+  .strict();
+
+/**
+ * Strict validation schema for inbound group_typing and group_stop_typing payload.
+ */
+export const groupTypingPayloadSchema = z
+  .object({
+    groupId: z
+      .string({ required_error: 'groupId is required' })
+      .uuid('groupId must be a valid UUID'),
+  })
+  .strict();
+
+/**
+ * Formats an outbound direct typing notification frame.
+ *
+ * @param {Object} params
+ * @param {string} params.userId - Initiating sender user UUID
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsTyping({ userId }) {
+  return JSON.stringify({
+    type: 'typing',
+    payload: { userId },
+  });
+}
+
+/**
+ * Formats an outbound direct stop_typing notification frame.
+ *
+ * @param {Object} params
+ * @param {string} params.userId - Initiating sender user UUID
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsStopTyping({ userId }) {
+  return JSON.stringify({
+    type: 'stop_typing',
+    payload: { userId },
+  });
+}
+
+/**
+ * Formats an outbound group typing notification frame.
+ *
+ * @param {Object} params
+ * @param {string} params.groupId - Group UUID
+ * @param {string} params.userId - Initiating sender user UUID
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsGroupTyping({ groupId, userId }) {
+  return JSON.stringify({
+    type: 'group_typing',
+    payload: { groupId, userId },
+  });
+}
+
+/**
+ * Formats an outbound group stop_typing notification frame.
+ *
+ * @param {Object} params
+ * @param {string} params.groupId - Group UUID
+ * @param {string} params.userId - Initiating sender user UUID
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsGroupStopTyping({ groupId, userId }) {
+  return JSON.stringify({
+    type: 'group_stop_typing',
+    payload: { groupId, userId },
+  });
+}
+
+/**
+ * Schema for the payload of a direct typing/stop_typing Redis Pub/Sub event.
+ */
+export const directTypingPubSubPayloadSchema = z
+  .object({
+    recipientUserId: z.string().uuid('recipientUserId must be a valid UUID'),
+    userId: z.string().uuid('userId must be a valid UUID'),
+  })
+  .strict();
+
+/**
+ * Formats a versioned direct typing Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {'typing'|'stop_typing'} params.event - Event name
+ * @param {string} params.recipientUserId - Target recipient user UUID
+ * @param {string} params.userId - Initiator sender user UUID
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubDirectTyping({ event, recipientUserId, userId }) {
+  return JSON.stringify({
+    event,
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      recipientUserId,
+      userId,
+    },
+  });
+}
+
+/**
+ * Schema for the payload of a group_typing/group_stop_typing Redis Pub/Sub event.
+ */
+export const groupTypingPubSubPayloadSchema = z
+  .object({
+    recipientUserIds: z.array(z.string().uuid('recipientUserId must be a valid UUID')),
+    groupId: z.string().uuid('groupId must be a valid UUID'),
+    userId: z.string().uuid('userId must be a valid UUID'),
+  })
+  .strict();
+
+/**
+ * Formats a versioned group typing Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {'group_typing'|'group_stop_typing'} params.event - Event name
+ * @param {Array<string>} params.recipientUserIds - Target recipient user UUIDs
+ * @param {string} params.groupId - Group UUID
+ * @param {string} params.userId - Initiator sender user UUID
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubGroupTyping({ event, recipientUserIds, groupId, userId }) {
+  return JSON.stringify({
+    event,
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      recipientUserIds,
+      groupId,
+      userId,
+    },
+  });
+}
+
+/**
+ * Strict schema for the payload of a 'membership.invalidated' Redis Pub/Sub event.
+ * Canonical payload contains strictly groupId.
+ */
+export const membershipInvalidatedPayloadSchema = z
+  .object({
+    groupId: z.string().uuid('groupId must be a valid UUID'),
+  })
+  .strict();
+
+/**
+ * Formats a versioned membership.invalidated Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {string} params.groupId - Group UUID
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubMembershipInvalidated({ groupId }) {
+  return JSON.stringify({
+    event: 'membership.invalidated',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      groupId,
+    },
+  });
+}

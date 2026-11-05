@@ -362,6 +362,23 @@ export const groupsRepository = {
   },
 
   /**
+   * Get all member user IDs for a group (used to populate membership cache).
+   *
+   * @param {import('pg').PoolClient|import('pg').Pool} executor
+   * @param {string} groupId - Group UUID
+   * @returns {Promise<Array<string>>} Array of member user UUIDs
+   */
+  async getGroupMemberUserIds(executor, groupId) {
+    const query = `
+      SELECT user_id AS "userId"
+      FROM group_members
+      WHERE group_id = $1;
+    `;
+    const { rows } = await executor.query(query, [groupId]);
+    return rows.map((r) => r.userId);
+  },
+
+  /**
    * List group messages using backward keyset pagination.
    * Fetches rows in reverse chronological order (newest first).
    *

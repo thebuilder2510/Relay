@@ -2,25 +2,108 @@ import http from 'http';
 import { app } from './app.js';
 import { env } from './config/env.js';
 import { pool } from './config/db.js';
-import { redis, redisSubscriber } from './config/redis.js';
+import { redis } from './config/redis.js';
 import { logger } from './core/utils/logger.js';
-import { createWebSocketGateway, closeWebSocketGateway } from './ws/gateway.js';
-import { createPubSub } from './ws/pubsub.js';
-import { connectionManager } from './ws/connectionManager.js';
+import { configureApp } from './bootstrap.js';
 
-const server = http.createServer(app);
+export const server = http.createServer(app);
 
-// Pub/Sub manager for distributed messaging
-const pubsub = createPubSub({
-  publisher: redis,
-  subscriber: redisSubscriber,
-  connectionManager,
+// Initialize shared production composition root
+export const { membershipCache, pubsub, groupsService, gateway } = configureApp({
+  app,
+  server,
 });
 
-// Mount the WebSocket gateway on the shared HTTP server
-createWebSocketGateway({ server, pubsub });
+let shutdownPromise = null;
 
-let isShuttingDown = false;
+export async function shutdown(signal = 'SIGTERM') {
+  if (shutdownPromise) {
+    return shutdownPromise;
+  }
+
+  shutdownPromise = (async () => {
+    logger.info({ signal }, 'Graceful shutdown signal received. Initiating cleanup...');
+
+    // 10-second watchdog: forces immediate failure exit if cleanup hangs
+    const watchdog = setTimeout(() => {
+      logger.error('Shutdown watchdog timer expired (10s), forcing termination');
+      if (process.env.NODE_ENV !== 'test') {
+        process.exit(signal === 'STARTUP_FAILURE' ? 1 : 0);
+      }
+    }, 10000);
+    watchdog.unref();
+
+    try {
+      // 1. Stop accepting new HTTP connections immediately and drain in-flight requests
+      if (server && server.listening) {
+        try {
+          await new Promise((resolve, reject) => {
+            server.close((err) => (err ? reject(err) : resolve()));
+          });
+          logger.info('HTTP server closed');
+        } catch (err) {
+          logger.warn({ err: err.message }, 'Error closing HTTP server (ignored)');
+        }
+      }
+
+      // 2. Close WebSocket gateway, terminate connections, and remove upgrade listener
+      try {
+        if (gateway && gateway.closeGateway) {
+          await gateway.closeGateway();
+        }
+        logger.info('WebSocket gateway closed');
+      } catch (err) {
+        logger.warn({ err: err.message }, 'Error closing WebSocket gateway (ignored)');
+      }
+
+      // 3. Close Pub/Sub subscriber (unsubscribes and quits dedicated subscriber client)
+      try {
+        if (pubsub) {
+          await pubsub.close();
+        }
+        logger.info('Pub/Sub subscriber closed');
+      } catch (err) {
+        logger.warn({ err: err.message }, 'Error closing Pub/Sub subscriber (ignored)');
+      }
+
+      // 4. Drain and close PostgreSQL connection pool (only if not already ended)
+      if (pool && !pool.ended) {
+        try {
+          await pool.end();
+          logger.info('PostgreSQL connection pool closed');
+        } catch (err) {
+          logger.warn({ err: err.message }, 'Error closing PostgreSQL pool (ignored)');
+        }
+      }
+
+      // 5. Disconnect Redis publisher client (only if not already closed/ended)
+      if (redis && redis.status !== 'end') {
+        try {
+          await redis.quit();
+          logger.info('Redis publisher client closed');
+        } catch (err) {
+          logger.warn({ err: err.message }, 'Error closing Redis publisher (ignored)');
+        }
+      }
+
+      clearTimeout(watchdog);
+      logger.info('Graceful shutdown completed successfully');
+
+      if (process.env.NODE_ENV !== 'test') {
+        process.exit(signal === 'STARTUP_FAILURE' ? 1 : 0);
+      }
+    } catch (err) {
+      clearTimeout(watchdog);
+      logger.error({ err: err.message }, 'Error during graceful shutdown');
+      if (process.env.NODE_ENV !== 'test') {
+        process.exit(1);
+      }
+      throw err;
+    }
+  })();
+
+  return shutdownPromise;
+}
 
 async function startServer() {
   try {
@@ -29,7 +112,7 @@ async function startServer() {
       logger.warn({ err: err.message }, 'Initial Redis publisher connection attempt failed (will retry)');
     });
 
-    // 2. Pub/Sub initialization: connect dedicated subscriber and subscribe to relay:pubsub:messages
+    // 2. Pub/Sub initialization: connect dedicated subscriber and confirm both subscriptions
     // Startup must connect and subscribe successfully before server.listen()
     // Subscription initialization failure prevents server from accepting traffic (fail-closed)
     await pubsub.start();
@@ -42,60 +125,14 @@ async function startServer() {
       );
     });
   } catch (err) {
-    logger.error({ err: err.message }, 'Failed to start server');
-    process.exit(1);
-  }
-}
-
-async function shutdown(signal) {
-  if (isShuttingDown) return;
-  isShuttingDown = true;
-
-  logger.info({ signal }, 'Graceful shutdown signal received. Initiating cleanup...');
-
-  // 10-second watchdog: forces immediate failure exit if cleanup hangs
-  const watchdog = setTimeout(() => {
-    logger.error('Shutdown watchdog timer expired (10s), forcing termination');
-    process.exit(1);
-  }, 10000);
-  watchdog.unref();
-
-  try {
-    // 1. Close WebSocket gateway, terminate connections, and stop new upgrades
-    await closeWebSocketGateway();
-    logger.info('WebSocket gateway closed');
-
-    // 2. Close Pub/Sub subscriber (unsubscribes and quits dedicated subscriber client)
-    await pubsub.close();
-    logger.info('Pub/Sub subscriber closed');
-
-    // 3. Stop accepting new HTTP connections and drain in-flight requests
-    await new Promise((resolve, reject) => {
-      server.close((err) => (err ? reject(err) : resolve()));
-    });
-    logger.info('HTTP server closed');
-
-    // 4. Drain and close PostgreSQL connection pool
-    await pool.end();
-    logger.info('PostgreSQL connection pool closed');
-
-    // 5. Disconnect Redis publisher client
-    await redis.quit();
-    logger.info('Redis publisher client closed');
-
-    clearTimeout(watchdog);
-    logger.info('Graceful shutdown completed successfully');
-    process.exit(0);
-  } catch (err) {
-    clearTimeout(watchdog);
-    logger.error({ err: err.message }, 'Error during graceful shutdown, terminating with failure');
-    process.exit(1);
+    logger.error({ err: err.message }, 'Failed to start server during initialization; initiating cleanup');
+    await shutdown('STARTUP_FAILURE');
   }
 }
 
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 
-startServer();
-
-export { server, pubsub };
+if (process.env.NODE_ENV !== 'test') {
+  startServer();
+}

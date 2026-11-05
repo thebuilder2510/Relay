@@ -4,6 +4,7 @@ import { groupsRepository } from './repository.js';
 import { AppError } from '../../core/errors/appError.js';
 import { ERROR_CODES } from '../../core/errors/errorCodes.js';
 import { decodeCursor, encodeCursor } from '../../core/utils/pagination.js';
+import { logger } from '../../core/utils/logger.js';
 import {
   toGroupCreatedDto,
   toGroupListDto,
@@ -11,7 +12,21 @@ import {
   toMemberUpdatedDto,
 } from './dtos.js';
 
-export const groupsService = {
+export function createGroupsService({ pool, groupsRepository, membershipCache, pubsub }) {
+  if (!pool) {
+    throw new Error('createGroupsService requires an explicit pool instance');
+  }
+  if (!groupsRepository) {
+    throw new Error('createGroupsService requires an explicit groupsRepository instance');
+  }
+  if (!membershipCache) {
+    throw new Error('createGroupsService requires an explicit membershipCache instance');
+  }
+  if (!pubsub) {
+    throw new Error('createGroupsService requires an explicit pubsub instance');
+  }
+
+  return {
   /**
    * Create a new group and add initial members atomically.
    *
@@ -209,6 +224,12 @@ export const groupsService = {
       });
 
       await client.query('COMMIT');
+      membershipCache.delete(groupId);
+      try {
+        await pubsub.publishMembershipInvalidated({ groupId });
+      } catch (pubErr) {
+        logger.error({ err: pubErr.message, groupId }, 'Failed to publish membership.invalidated post-commit');
+      }
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -285,6 +306,12 @@ export const groupsService = {
       await groupsRepository.removeMember(client, groupId, targetUserId);
 
       await client.query('COMMIT');
+      membershipCache.delete(groupId);
+      try {
+        await pubsub.publishMembershipInvalidated({ groupId });
+      } catch (pubErr) {
+        logger.error({ err: pubErr.message, groupId }, 'Failed to publish membership.invalidated post-commit');
+      }
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -365,6 +392,12 @@ export const groupsService = {
       );
 
       await client.query('COMMIT');
+      membershipCache.delete(groupId);
+      try {
+        await pubsub.publishMembershipInvalidated({ groupId });
+      } catch (pubErr) {
+        logger.error({ err: pubErr.message, groupId }, 'Failed to publish membership.invalidated post-commit');
+      }
       return toMemberUpdatedDto({
         userId: updated.user_id,
         role: updated.role,
@@ -420,6 +453,12 @@ export const groupsService = {
       await groupsRepository.deleteGroup(client, groupId);
 
       await client.query('COMMIT');
+      membershipCache.delete(groupId);
+      try {
+        await pubsub.publishMembershipInvalidated({ groupId });
+      } catch (pubErr) {
+        logger.error({ err: pubErr.message, groupId }, 'Failed to publish membership.invalidated post-commit');
+      }
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -579,4 +618,5 @@ export const groupsService = {
       nextBefore,
     };
   },
-};
+  };
+}
