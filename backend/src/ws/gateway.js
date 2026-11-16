@@ -22,6 +22,11 @@ import { sendWsSafe } from './send.js';
 import { messagesService } from '../modules/messages/service.js';
 import { usersService } from '../modules/users/service.js';
 import { groupsRepository } from '../modules/groups/repository.js';
+import { presenceService as defaultPresenceService } from '../modules/presence/service.js';
+import {
+  PRESENCE_HEARTBEAT_INTERVAL_MS,
+  PRESENCE_TERMINATION_DEADLINE_MS,
+} from '../modules/presence/constants.js';
 import { pool } from '../config/db.js';
 import { AppError } from '../core/errors/appError.js';
 import { ERROR_CODES } from '../core/errors/errorCodes.js';
@@ -69,6 +74,7 @@ export function createWebSocketGateway({
   connectionManager: cm = connectionManager,
   membershipCache,
   groupsService,
+  presenceService: ps = defaultPresenceService,
 }) {
   if (!pubsub) {
     throw new Error('createWebSocketGateway requires an explicit pubsub instance');
@@ -254,6 +260,90 @@ export function createWebSocketGateway({
     ws.tokenExp = authContext.exp;
     ws.isAlive = true;
     ws._cleanedUp = false;
+    ws._lifecycleState = 'ACTIVE';
+    ws._lastSuccessfulRefreshMonotonic = performance.now();
+    ws._leaseOpPromise = Promise.resolve();
+    ws._deadlineTimer = null;
+    ws._heartbeatInterval = null;
+
+    /**
+     * Serializes per-connection Redis lease operations without Promise.race.
+     * Operations strictly chain on the settlement of previous network operations.
+     */
+    const enqueueLeaseOp = (opFn) => {
+      if (ws._lifecycleState !== 'ACTIVE') {
+        return Promise.resolve(null);
+      }
+      ws._leaseOpPromise = ws._leaseOpPromise
+        .then(async () => {
+          if (ws._lifecycleState !== 'ACTIVE') {
+            return null;
+          }
+          return await opFn();
+        })
+        .catch((err) => {
+          logger.warn(
+            { err: err.message, connectionId: ws.id, userId: ws.userId },
+            'Presence lease operation error'
+          );
+          return null;
+        });
+      return ws._leaseOpPromise;
+    };
+
+    /**
+     * Synchronously transitions socket lifecycle to TERMINATING and queues lease removal.
+     */
+    const terminateSocket = (reason) => {
+      if (ws._lifecycleState === 'TERMINATED' || ws._lifecycleState === 'TERMINATING') {
+        return;
+      }
+      ws._lifecycleState = 'TERMINATING';
+      if (ws._deadlineTimer) {
+        clearTimeout(ws._deadlineTimer);
+        ws._deadlineTimer = null;
+      }
+      if (ws._heartbeatInterval) {
+        clearInterval(ws._heartbeatInterval);
+        ws._heartbeatInterval = null;
+      }
+
+      try {
+        ws.terminate();
+      } catch {}
+
+      // Queue removeLease strictly after earlier operations settle
+      ws._leaseOpPromise = ws._leaseOpPromise
+        .then(async () => {
+          try {
+            await ps.removeLease(ws.userId, ws.id);
+          } catch (err) {
+            logger.warn(
+              { err: err.message, connectionId: ws.id, userId: ws.userId },
+              'Failed to remove presence lease on termination'
+            );
+          }
+        })
+        .finally(() => {
+          ws._lifecycleState = 'TERMINATED';
+        });
+    };
+
+    /**
+     * Schedules or resets the local 60-second termination deadline.
+     */
+    const scheduleDeadlineTimer = () => {
+      if (ws._deadlineTimer) {
+        clearTimeout(ws._deadlineTimer);
+      }
+      ws._deadlineTimer = setTimeout(() => {
+        logger.info(
+          { connectionId: ws.id, userId: ws.userId },
+          'Connection reached 60s termination deadline without successful refresh'
+        );
+        terminateSocket('HEARTBEAT_TIMEOUT');
+      }, PRESENCE_TERMINATION_DEADLINE_MS);
+    };
 
     // Idempotent socket cleanup
     const cleanup = () => {
@@ -264,8 +354,34 @@ export function createWebSocketGateway({
         clearTimeout(ws.expiryTimer);
         ws.expiryTimer = null;
       }
+      if (ws._deadlineTimer) {
+        clearTimeout(ws._deadlineTimer);
+        ws._deadlineTimer = null;
+      }
+      if (ws._heartbeatInterval) {
+        clearInterval(ws._heartbeatInterval);
+        ws._heartbeatInterval = null;
+      }
 
       cm.unregister(ws);
+
+      if (ws._lifecycleState === 'ACTIVE') {
+        ws._lifecycleState = 'TERMINATING';
+        ws._leaseOpPromise = ws._leaseOpPromise
+          .then(async () => {
+            try {
+              await ps.removeLease(ws.userId, ws.id);
+            } catch (err) {
+              logger.warn(
+                { err: err.message, connectionId: ws.id, userId: ws.userId },
+                'Failed to remove presence lease on close'
+              );
+            }
+          })
+          .finally(() => {
+            ws._lifecycleState = 'TERMINATED';
+          });
+      }
     };
 
     ws.on('close', cleanup);
@@ -276,6 +392,59 @@ export function createWebSocketGateway({
 
     // Register socket in connection manager
     cm.register(ws);
+
+    // Initial presence lease creation
+    enqueueLeaseOp(async () => {
+      try {
+        const res = await ps.createLease(ws.userId, ws.id);
+        if (res.status === 'OWNERSHIP_CONFLICT') {
+          logger.warn({ connectionId: ws.id, userId: ws.userId }, 'Ownership conflict on lease creation');
+          terminateSocket('OWNERSHIP_CONFLICT');
+        }
+        return res;
+      } catch (err) {
+        logger.warn({ err: err.message, connectionId: ws.id, userId: ws.userId }, 'Failed to create presence lease');
+        return null;
+      }
+    });
+    scheduleDeadlineTimer();
+
+    // Heartbeat ping/pong loop
+    ws._heartbeatInterval = setInterval(() => {
+      if (ws._lifecycleState !== 'ACTIVE' || ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      try {
+        ws.ping();
+      } catch {}
+    }, PRESENCE_HEARTBEAT_INTERVAL_MS);
+
+    ws.on('pong', () => {
+      const elapsedMs = performance.now() - ws._lastSuccessfulRefreshMonotonic;
+      if (ws._lifecycleState !== 'ACTIVE' || elapsedMs >= PRESENCE_TERMINATION_DEADLINE_MS) {
+        logger.warn(
+          { connectionId: ws.id, userId: ws.userId, elapsedMs, state: ws._lifecycleState },
+          'Pong rejected by ingress fence: terminating socket'
+        );
+        terminateSocket('HEARTBEAT_DEADLINE_EXCEEDED');
+        return;
+      }
+
+      enqueueLeaseOp(async () => {
+        const res = await ps.refreshLease(ws.userId, ws.id);
+        if (res && (res.status === 'REFRESHED' || res.userOnline)) {
+          ws._lastSuccessfulRefreshMonotonic = performance.now();
+          scheduleDeadlineTimer();
+        } else if (res && (res.status === 'EXPIRED_LEASE' || res.status === 'MISSING_LEASE')) {
+          logger.warn(
+            { connectionId: ws.id, userId: ws.userId, status: res.status },
+            'Lease lost or expired in Redis; terminating socket'
+          );
+          terminateSocket('LEASE_LOST');
+        }
+        return res;
+      });
+    });
 
     // Schedule socket closure at JWT expiry
     const msUntilExpiry = authContext.exp * 1000 - Date.now();

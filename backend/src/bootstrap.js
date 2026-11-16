@@ -4,6 +4,7 @@ import { createGroupsService } from './modules/groups/service.js';
 import { createPubSub } from './ws/pubsub.js';
 import { createWebSocketGateway } from './ws/gateway.js';
 import { connectionManager as defaultCm } from './ws/connectionManager.js';
+import { presenceService as defaultPresenceService } from './modules/presence/service.js';
 import { redis, redisSubscriber } from './config/redis.js';
 import { pool } from './config/db.js';
 
@@ -32,6 +33,7 @@ export function configureApp({
   groupsRepository = defaultGroupsRepository,
   connectionManager = defaultCm,
   membershipCache = createMembershipCache(),
+  presenceService = defaultPresenceService,
 } = {}) {
   if (!app) {
     throw new Error('configureApp requires an Express app instance');
@@ -67,6 +69,7 @@ export function configureApp({
     connectionManager,
     membershipCache,
     groupsService,
+    presenceService,
   });
 
   return {
@@ -75,5 +78,6 @@ export function configureApp({
     groupsService,
     groupsRepository,
     gateway,
+    presenceService,
   };
 }

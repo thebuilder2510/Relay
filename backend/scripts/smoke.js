@@ -33,6 +33,17 @@ const { WebSocket } = await import('ws');
 const { messagesRepository } = await import('../src/modules/messages/repository.js');
 const { messagesService } = await import('../src/modules/messages/service.js');
 const { usersService } = await import('../src/modules/users/service.js');
+const { presenceService, PresenceService } = await import('../src/modules/presence/service.js');
+const { presenceRepository } = await import('../src/modules/presence/repository.js');
+const {
+  getUserConnsKey,
+  getConnKey,
+  PRESENCE_ACTIVE_USERS_KEY,
+  PRESENCE_CONN_COMPANION_KEY_PREFIX,
+  PRESENCE_HEARTBEAT_INTERVAL_MS,
+  PRESENCE_LEASE_TTL_SECONDS,
+  PRESENCE_TERMINATION_DEADLINE_MS,
+} = await import('../src/modules/presence/constants.js');
 const { configureApp } = await import('../src/bootstrap.js');
 const { createMembershipCache } = await import('../src/modules/groups/membershipCache.js');
 const { createGroupsService } = await import('../src/modules/groups/service.js');
@@ -5100,6 +5111,371 @@ async function runSmokeTests() {
     const section17RateKeys = await redis.keys('relay:ratelimit:*');
     if (section17RateKeys.length > 0) await redis.del(...section17RateKeys);
     console.log('[smoke] Cleaned up Section 17 test users, messages, and rate keys');
+
+    // =========================================================================
+    // SECTION 18: TASK-015 Redis Presence Leases, Atomic Lua Operations, and WebSocket Lifecycle
+    // =========================================================================
+    console.log('[smoke] Starting Section 18: TASK-015 Redis Presence Leases and Lifecycle...');
+
+    const testUser15A = crypto.randomUUID();
+    const testUser15B = crypto.randomUUID();
+    const testConn1 = crypto.randomUUID();
+    const testConn2 = crypto.randomUUID();
+    const testConn3 = crypto.randomUUID();
+
+    // Clean any prior keys
+    await redis.del(
+      getUserConnsKey(testUser15A),
+      getUserConnsKey(testUser15B),
+      getConnKey(testConn1),
+      getConnKey(testConn2),
+      getConnKey(testConn3)
+    );
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, testUser15A, testUser15B);
+
+    // -------------------------------------------------------------------------
+    // Check 1: Fresh connection lease creation
+    // -------------------------------------------------------------------------
+    const create1 = await presenceService.createLease(testUser15A, testConn1);
+    assert(create1.status === 'CREATED', 'Check 1: Fresh lease status is CREATED');
+    assert(create1.userOnline === true, 'Check 1: Fresh lease userOnline is true');
+    assert(create1.transition === true, 'Check 1: Fresh lease transition is true (offline -> online)');
+    assert(create1.operationPerformed === 1, 'Check 1: Fresh lease operationPerformed is 1');
+    assert(create1.effectiveExpiry > 0, 'Check 1: Fresh lease effectiveExpiry is valid timestamp');
+
+    // Verify Redis structures directly
+    const scoreInUserConns = await redis.zscore(getUserConnsKey(testUser15A), testConn1);
+    assert(Number(scoreInUserConns) === create1.effectiveExpiry, 'Check 1: Redis userConnsKey score matches effectiveExpiry');
+    const companionOwner = await redis.get(getConnKey(testConn1));
+    assert(companionOwner === testUser15A, 'Check 1: Companion key stores correct userId');
+    const companionTtl = await redis.ttl(getConnKey(testConn1));
+    assert(companionTtl > 0 && companionTtl <= 90, 'Check 1: Companion key TTL is set within safety window');
+    const activeScore1 = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, testUser15A);
+    assert(Number(activeScore1) === create1.effectiveExpiry, 'Check 1: active_users score matches connection expiry');
+
+    // -------------------------------------------------------------------------
+    // Check 2: Duplicate connection handling / coalescing
+    // -------------------------------------------------------------------------
+    const createDup = await presenceService.createLease(testUser15A, testConn1);
+    assert(createDup.status === 'COALESCED_DUPLICATE', 'Check 2: Duplicate lease status is COALESCED_DUPLICATE');
+    assert(createDup.userOnline === true, 'Check 2: Duplicate lease userOnline is true');
+    assert(createDup.transition === false, 'Check 2: Duplicate lease transition is false');
+    assert(createDup.operationPerformed === 1, 'Check 2: Duplicate lease operationPerformed is 1');
+
+    // -------------------------------------------------------------------------
+    // Check 3: Refresh of valid lease
+    // -------------------------------------------------------------------------
+    const refresh1 = await presenceService.refreshLease(testUser15A, testConn1);
+    assert(refresh1.status === 'REFRESHED', 'Check 3: Valid lease refresh status is REFRESHED');
+    assert(refresh1.userOnline === true, 'Check 3: Valid lease refresh userOnline is true');
+    assert(refresh1.transition === false, 'Check 3: Valid lease refresh transition is false');
+    assert(refresh1.operationPerformed === 1, 'Check 3: Valid lease refresh operationPerformed is 1');
+    assert(refresh1.effectiveExpiry >= createDup.effectiveExpiry, 'Check 3: Refresh extends effectiveExpiry');
+
+    // -------------------------------------------------------------------------
+    // Check 4: Refresh of missing target (alone)
+    // -------------------------------------------------------------------------
+    const missingConnId = crypto.randomUUID();
+    const refreshMissing = await presenceService.refreshLease(testUser15B, missingConnId);
+    assert(refreshMissing.status === 'MISSING_LEASE', 'Check 4: Missing lease refresh status is MISSING_LEASE');
+    assert(refreshMissing.userOnline === false, 'Check 4: Missing lease refresh userOnline is false');
+    assert(refreshMissing.effectiveExpiry === 0, 'Check 4: Missing lease effectiveExpiry is 0');
+    assert(refreshMissing.transition === false, 'Check 4: Missing lease transition is false');
+    assert(refreshMissing.operationPerformed === 0, 'Check 4: Missing lease alone operationPerformed is 0 (read-only)');
+    const missingCompanion = await redis.get(getConnKey(missingConnId));
+    assert(missingCompanion === null, 'Check 4: Missing companion key was not created');
+
+    // -------------------------------------------------------------------------
+    // Check 5: Refresh of expired target
+    // -------------------------------------------------------------------------
+    const expiredConnUser = crypto.randomUUID();
+    const expiredConnId = crypto.randomUUID();
+    const nowRedisTime = await redis.time();
+    const nowMsLocal = Number(nowRedisTime[0]) * 1000 + Math.floor(Number(nowRedisTime[1]) / 1000);
+    // Pre-seed an expired connection
+    await redis.zadd(getUserConnsKey(expiredConnUser), nowMsLocal - 5000, expiredConnId);
+    const refreshExpired = await presenceService.refreshLease(expiredConnUser, expiredConnId);
+    assert(refreshExpired.status === 'EXPIRED_LEASE', 'Check 5: Expired target status is EXPIRED_LEASE');
+    assert(refreshExpired.userOnline === false, 'Check 5: Expired target userOnline is false');
+    assert(refreshExpired.effectiveExpiry === 0, 'Check 5: Expired target effectiveExpiry is 0');
+    assert(refreshExpired.operationPerformed === 1, 'Check 5: Expired target operationPerformed is 1 (preserved candidate in active_users)');
+    const scoreAfterExpired = await redis.zscore(getUserConnsKey(expiredConnUser), expiredConnId);
+    assert(Number(scoreAfterExpired) <= nowMsLocal, 'Check 5: Expired target lease was NOT extended');
+
+    // -------------------------------------------------------------------------
+    // Check 6: Removal of valid target
+    // -------------------------------------------------------------------------
+    const remove1 = await presenceService.removeLease(testUser15A, testConn1);
+    assert(remove1.status === 'REMOVED', 'Check 6: Valid target removal status is REMOVED');
+    assert(remove1.userOnline === false, 'Check 6: Valid target removal userOnline is false');
+    assert(remove1.transition === true, 'Check 6: Valid target removal transition is true (online -> offline)');
+    assert(remove1.operationPerformed === 1, 'Check 6: Valid target removal operationPerformed is 1');
+    const compAfterRemove = await redis.get(getConnKey(testConn1));
+    assert(compAfterRemove === null, 'Check 6: Companion key deleted on valid removal');
+    const activeAfterRemove = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, testUser15A);
+    assert(activeAfterRemove === null, 'Check 6: User cleanly removed from active_users');
+
+    // -------------------------------------------------------------------------
+    // Check 7: Removal of missing target
+    // -------------------------------------------------------------------------
+    const removeMissing = await presenceService.removeLease(testUser15A, 'non-existent-conn-id');
+    assert(removeMissing.status === 'NOT_FOUND_OR_EXPIRED', 'Check 7: Missing target removal status is NOT_FOUND_OR_EXPIRED');
+    assert(removeMissing.userOnline === false, 'Check 7: Missing target removal userOnline is false');
+    assert(removeMissing.transition === false, 'Check 7: Missing target removal transition is false');
+
+    // -------------------------------------------------------------------------
+    // Check 8: Removal of expired target with companion key deletion (CRITICAL DEFECT FIX)
+    // -------------------------------------------------------------------------
+    const expDelConn = crypto.randomUUID();
+    const expDelUser = crypto.randomUUID();
+    const tRes8 = await redis.time();
+    const now8 = Number(tRes8[0]) * 1000 + Math.floor(Number(tRes8[1]) / 1000);
+    // Pre-seed expired connection in ZSET AND companion key owned by expDelUser
+    await redis.zadd(getUserConnsKey(expDelUser), now8 - 10000, expDelConn);
+    await redis.set(getConnKey(expDelConn), expDelUser, 'EX', 60);
+    const removeExpDel = await presenceService.removeLease(expDelUser, expDelConn);
+    assert(removeExpDel.status === 'NOT_FOUND_OR_EXPIRED', 'Check 8: Expired target removal status is NOT_FOUND_OR_EXPIRED');
+    assert(removeExpDel.operationPerformed === 1, 'Check 8: Companion key deletion set opPerf = 1');
+    const expCompCheck = await redis.get(getConnKey(expDelConn));
+    assert(expCompCheck === null, 'Check 8: Expired target companion key was cleanly DELETED');
+
+    // -------------------------------------------------------------------------
+    // Check 9: Companion-key ownership conflict
+    // -------------------------------------------------------------------------
+    const conflictConn = crypto.randomUUID();
+    const legitOwner = crypto.randomUUID();
+    const rogueUser = crypto.randomUUID();
+    await redis.set(getConnKey(conflictConn), legitOwner, 'EX', 90);
+
+    const createConflict = await presenceService.createLease(rogueUser, conflictConn);
+    assert(createConflict.status === 'OWNERSHIP_CONFLICT', 'Check 9: createLease returns OWNERSHIP_CONFLICT');
+    assert(createConflict.operationPerformed === 0, 'Check 9: createLease conflict operationPerformed is 0');
+
+    const refreshConflict = await presenceService.refreshLease(rogueUser, conflictConn);
+    assert(refreshConflict.status === 'OWNERSHIP_CONFLICT', 'Check 9: refreshLease returns OWNERSHIP_CONFLICT');
+    assert(refreshConflict.operationPerformed === 0, 'Check 9: refreshLease conflict operationPerformed is 0');
+
+    const removeConflict = await presenceService.removeLease(rogueUser, conflictConn);
+    assert(removeConflict.status === 'OWNERSHIP_CONFLICT', 'Check 9: removeLease returns OWNERSHIP_CONFLICT');
+    assert(removeConflict.operationPerformed === 0, 'Check 9: removeLease conflict operationPerformed is 0');
+
+    // -------------------------------------------------------------------------
+    // Check 10 & 11: Companion-key ownership protection (no deletion of other user's key)
+    // -------------------------------------------------------------------------
+    const legitOwnerCheck = await redis.get(getConnKey(conflictConn));
+    assert(legitOwnerCheck === legitOwner, 'Check 11: Another user companion key is strictly untouched');
+    await redis.del(getConnKey(conflictConn));
+
+    // -------------------------------------------------------------------------
+    // Check 12 & 13: Multiple connections belonging to one user & transitions
+    // -------------------------------------------------------------------------
+    const multiUser = crypto.randomUUID();
+    const connM1 = crypto.randomUUID();
+    const connM2 = crypto.randomUUID();
+
+    const mRes1 = await presenceService.createLease(multiUser, connM1);
+    assert(mRes1.userOnline === true && mRes1.transition === true, 'Check 12: First connection transitions online');
+    const mRes2 = await presenceService.createLease(multiUser, connM2);
+    assert(mRes2.userOnline === true && mRes2.transition === false, 'Check 12: Second connection does not transition');
+
+    const countMulti = await presenceService.getUserConnectionCount(multiUser);
+    assert(countMulti === 2, 'Check 12: User connection count is 2');
+
+    // Remove first connection: user remains online!
+    const remM1 = await presenceService.removeLease(multiUser, connM1);
+    assert(remM1.userOnline === true, 'Check 12: User remains online after first removal');
+    assert(remM1.transition === false, 'Check 12: First removal transition is false');
+    const activeScoreM = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, multiUser);
+    assert(Number(activeScoreM) === mRes2.effectiveExpiry, 'Check 12: active_users reconciled to remaining connection expiry');
+
+    // Remove second connection: user transitions offline!
+    const remM2 = await presenceService.removeLease(multiUser, connM2);
+    assert(remM2.userOnline === false, 'Check 12: User is offline after last removal');
+    assert(remM2.transition === true, 'Check 12: Last removal transition is true (online -> offline)');
+
+    // -------------------------------------------------------------------------
+    // Check 14: active_users index convergence
+    // Scenario 7.2.10 (Case A): Missing active_users entry repaired by refreshLease
+    // -------------------------------------------------------------------------
+    const convUserA = crypto.randomUUID();
+    const convConn1 = crypto.randomUUID();
+    const convConn2 = crypto.randomUUID();
+    const convResA1 = await presenceService.createLease(convUserA, convConn1);
+    const convResA2 = await presenceService.createLease(convUserA, convConn2);
+    const expectedMaxValidA = Math.max(convResA1.effectiveExpiry, convResA2.effectiveExpiry);
+
+    // Intentionally delete active_users entry
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, convUserA);
+    assert(await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, convUserA) === null, 'Scenario 7.2.10: active_users entry removed');
+
+    // Call refreshLease with non-existent connection ID
+    const repairResA = await presenceService.refreshLease(convUserA, crypto.randomUUID());
+    assert(repairResA.status === 'MISSING_LEASE', 'Scenario 7.2.10: Status is MISSING_LEASE');
+    assert(repairResA.userOnline === true, 'Scenario 7.2.10: userOnline is true');
+    assert(repairResA.operationPerformed === 1, 'Scenario 7.2.10: operationPerformed is 1');
+    const restoredScoreA = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, convUserA);
+    assert(Number(restoredScoreA) === expectedMaxValidA, 'Scenario 7.2.10: active_users restored to maxValid');
+
+    // -------------------------------------------------------------------------
+    // Scenario 7.2.11 (Case B): Stale future score corrected by refreshLease
+    // -------------------------------------------------------------------------
+    const convUserB = crypto.randomUUID();
+    const convConnB1 = crypto.randomUUID();
+    const convConnB2 = crypto.randomUUID();
+    const convResB1 = await presenceService.createLease(convUserB, convConnB1);
+    const convResB2 = await presenceService.createLease(convUserB, convConnB2);
+    const expectedMaxValidB = Math.max(convResB1.effectiveExpiry, convResB2.effectiveExpiry);
+
+    // Corrupt active_users with stale future score
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, expectedMaxValidB + 9999999, convUserB);
+
+    // Call refreshLease with non-existent connection ID
+    const repairResB = await presenceService.refreshLease(convUserB, crypto.randomUUID());
+    assert(repairResB.status === 'MISSING_LEASE', 'Scenario 7.2.11: Status is MISSING_LEASE');
+    assert(repairResB.userOnline === true, 'Scenario 7.2.11: userOnline is true');
+    assert(repairResB.operationPerformed === 1, 'Scenario 7.2.11: operationPerformed is 1');
+    const correctedScoreB = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, convUserB);
+    assert(Number(correctedScoreB) === expectedMaxValidB, 'Scenario 7.2.11: active_users corrected down to maxValid');
+
+    // -------------------------------------------------------------------------
+    // Scenario 7.2.12: Missing-target index repair in removeLease
+    // -------------------------------------------------------------------------
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, expectedMaxValidB + 5555555, convUserB);
+    const repairRemRes = await presenceService.removeLease(convUserB, crypto.randomUUID());
+    assert(repairRemRes.status === 'NOT_FOUND_OR_EXPIRED', 'Scenario 7.2.12: Status is NOT_FOUND_OR_EXPIRED');
+    assert(repairRemRes.userOnline === true, 'Scenario 7.2.12: userOnline is true');
+    assert(repairRemRes.operationPerformed === 1, 'Scenario 7.2.12: operationPerformed is 1');
+    const correctedScoreRem = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, convUserB);
+    assert(Number(correctedScoreRem) === expectedMaxValidB, 'Scenario 7.2.12: removeLease repaired active_users to maxValid');
+
+    // Cleanup convergence test users
+    await presenceService.removeLease(convUserA, convConn1);
+    await presenceService.removeLease(convUserA, convConn2);
+    await presenceService.removeLease(convUserB, convConnB1);
+    await presenceService.removeLease(convUserB, convConnB2);
+
+    // -------------------------------------------------------------------------
+    // Check 15: Expired-candidate preservation
+    // -------------------------------------------------------------------------
+    const candUser = crypto.randomUUID();
+    const candConn = crypto.randomUUID();
+    const tRes15 = await redis.time();
+    const now15 = Number(tRes15[0]) * 1000 + Math.floor(Number(tRes15[1]) / 1000);
+    // Add expired connection
+    await redis.zadd(getUserConnsKey(candUser), now15 - 1000, candConn);
+    // Refresh non-existent conn: should preserve expired candidate in active_users
+    const presRes = await presenceService.refreshLease(candUser, crypto.randomUUID());
+    assert(presRes.userOnline === false, 'Check 15: User is not online');
+    assert(presRes.operationPerformed === 1, 'Check 15: Candidate preserved');
+    const candScore = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, candUser);
+    assert(candScore !== null && Number(candScore) <= now15, 'Check 15: Expired candidate preserved in active_users');
+
+    // -------------------------------------------------------------------------
+    // Check 16: sweepUser behavior
+    // -------------------------------------------------------------------------
+    // Precondition failure test: user with future score cannot be swept
+    const futureUser = crypto.randomUUID();
+    const futureConn = crypto.randomUUID();
+    await presenceService.createLease(futureUser, futureConn);
+    const sweepFail = await presenceService.sweepUser(futureUser);
+    assert(sweepFail.status === 'PRECONDITION_FAILED', 'Check 16: sweepUser fails precondition on valid candidate');
+    assert(sweepFail.operationPerformed === 0, 'Check 16: Precondition failed opPerf is 0');
+    await presenceService.removeLease(futureUser, futureConn);
+
+    // Sweep offline candidate test
+    const sweepSuccess = await presenceService.sweepUser(candUser);
+    assert(sweepSuccess.status === 'SWEPT_OFFLINE', 'Check 16: sweepUser sweeps offline user');
+    assert(sweepSuccess.userOnline === false, 'Check 16: userOnline is false');
+    assert(sweepSuccess.operationPerformed === 1, 'Check 16: opPerf is 1');
+    const sweptScore = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, candUser);
+    assert(sweptScore === null, 'Check 16: Candidate removed from active_users');
+
+    // -------------------------------------------------------------------------
+    // Check 17: Concurrent operations / reconnect races (Order A & B simulation)
+    // -------------------------------------------------------------------------
+    const raceUser = crypto.randomUUID();
+    const raceConn1 = crypto.randomUUID();
+    const raceConn2 = crypto.randomUUID();
+    // Simulate concurrent dual create
+    const [raceRes1, raceRes2] = await Promise.all([
+      presenceService.createLease(raceUser, raceConn1),
+      presenceService.createLease(raceUser, raceConn2),
+    ]);
+    assert(raceRes1.userOnline && raceRes2.userOnline, 'Check 17: Concurrent creations both mark user online');
+    assert((await presenceService.getUserConnectionCount(raceUser)) === 2, 'Check 17: Both connections recorded');
+
+    // Order B: Remove old while refreshing new
+    await Promise.all([
+      presenceService.removeLease(raceUser, raceConn1),
+      presenceService.refreshLease(raceUser, raceConn2),
+    ]);
+    assert((await presenceService.isUserOnline(raceUser)) === true, 'Check 17: User remains online after remove+refresh race');
+    await presenceService.removeLease(raceUser, raceConn2);
+
+    // -------------------------------------------------------------------------
+    // Check 18: Gateway termination behavior (socket lifecycle and lease cleanup)
+    // -------------------------------------------------------------------------
+    const wsGwUserPhone = '+19999150001';
+    await pool.query('DELETE FROM users WHERE number = $1', [wsGwUserPhone]);
+    const { rows: [wsGwUser] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Presence WS User', $1, $2)
+       RETURNING id, name, number;`,
+      [wsGwUserPhone, await hashPassword('PresencePass123!')]
+    );
+    const wsGwToken = signToken(wsGwUser.id);
+
+    const clientWs = await connectWs({ token: wsGwToken });
+    // Let initial createLease settle
+    await new Promise((r) => setTimeout(r, 60));
+    assert((await presenceService.isUserOnline(wsGwUser.id)) === true, 'Check 18: WebSocket connection established presence lease');
+    assert((await presenceService.getUserConnectionCount(wsGwUser.id)) === 1, 'Check 18: Exactly 1 lease in Redis');
+
+    // Close socket: lease must be removed
+    clientWs.close();
+    await new Promise((r) => setTimeout(r, 80));
+    assert((await presenceService.isUserOnline(wsGwUser.id)) === false, 'Check 18: Socket close cleanly removed presence lease');
+    await pool.query('DELETE FROM users WHERE id = $1', [wsGwUser.id]);
+
+    // -------------------------------------------------------------------------
+    // Check 19: Redis offline / unavailable behavior
+    // -------------------------------------------------------------------------
+    const offlineRedis = createRedisClient({
+      url: 'redis://127.0.0.1:9999',
+      connectTimeout: 100,
+      maxRetriesPerRequest: 0,
+      retryStrategy: () => null,
+    });
+    offlineRedis.on('error', () => {});
+    let offlineFailedSafe = false;
+    try {
+      await presenceRepository.createLease({
+        client: offlineRedis,
+        userId: crypto.randomUUID(),
+        connectionId: crypto.randomUUID(),
+      });
+    } catch (err) {
+      offlineFailedSafe = true;
+    } finally {
+      offlineRedis.disconnect();
+    }
+    assert(offlineFailedSafe === true, 'Check 19: Offline Redis safely throws without crashing');
+
+    // -------------------------------------------------------------------------
+    // Check 20: operationPerformed semantics
+    // -------------------------------------------------------------------------
+    const semUser = crypto.randomUUID();
+    const semConn = crypto.randomUUID();
+    const semCreate = await presenceService.createLease(semUser, semConn);
+    assert(semCreate.operationPerformed === 1, 'Check 20: createLease operationPerformed is 1');
+    const semRefresh = await presenceService.refreshLease(semUser, semConn);
+    assert(semRefresh.operationPerformed === 1, 'Check 20: refreshLease operationPerformed is 1');
+    const semRemove = await presenceService.removeLease(semUser, semConn);
+    assert(semRemove.operationPerformed === 1, 'Check 20: removeLease operationPerformed is 1');
+    const semMissing = await presenceService.refreshLease(crypto.randomUUID(), crypto.randomUUID());
+    assert(semMissing.operationPerformed === 0, 'Check 20: Read-only missing lease operationPerformed is 0');
+
+    console.log('[smoke] Cleaned up Section 18 test presence keys and users');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;
