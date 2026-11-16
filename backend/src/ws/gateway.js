@@ -17,6 +17,7 @@ import {
   readMessagesPayloadSchema,
   formatWsAck,
   formatWsReadMessagesAck,
+  formatWsOnlineUsers,
 } from './validator.js';
 import { sendWsSafe } from './send.js';
 import { messagesService } from '../modules/messages/service.js';
@@ -316,7 +317,17 @@ export function createWebSocketGateway({
       ws._leaseOpPromise = ws._leaseOpPromise
         .then(async () => {
           try {
-            await ps.removeLease(ws.userId, ws.id);
+            const res = await ps.removeLease(ws.userId, ws.id);
+            if (res && res.transition) {
+              try {
+                await pubsub.publishPresenceOffline({ userId: ws.userId });
+              } catch (pubErr) {
+                logger.warn(
+                  { err: pubErr.message, userId: ws.userId },
+                  'Failed to publish presence.offline on termination'
+                );
+              }
+            }
           } catch (err) {
             logger.warn(
               { err: err.message, connectionId: ws.id, userId: ws.userId },
@@ -370,7 +381,17 @@ export function createWebSocketGateway({
         ws._leaseOpPromise = ws._leaseOpPromise
           .then(async () => {
             try {
-              await ps.removeLease(ws.userId, ws.id);
+              const res = await ps.removeLease(ws.userId, ws.id);
+              if (res && res.transition) {
+                try {
+                  await pubsub.publishPresenceOffline({ userId: ws.userId });
+                } catch (pubErr) {
+                  logger.warn(
+                    { err: pubErr.message, userId: ws.userId },
+                    'Failed to publish presence.offline on close'
+                  );
+                }
+              }
             } catch (err) {
               logger.warn(
                 { err: err.message, connectionId: ws.id, userId: ws.userId },
@@ -393,14 +414,48 @@ export function createWebSocketGateway({
     // Register socket in connection manager
     cm.register(ws);
 
-    // Initial presence lease creation
+    // Initial presence lease creation, 0->1 transition publish, and snapshot delivery
     enqueueLeaseOp(async () => {
       try {
         const res = await ps.createLease(ws.userId, ws.id);
         if (res.status === 'OWNERSHIP_CONFLICT') {
           logger.warn({ connectionId: ws.id, userId: ws.userId }, 'Ownership conflict on lease creation');
           terminateSocket('OWNERSHIP_CONFLICT');
+          return res;
         }
+
+        // 1. If 0 -> 1 transition, broadcast presence.online across cluster
+        if (res.transition) {
+          try {
+            await pubsub.publishPresenceOnline({ userId: ws.userId });
+          } catch (pubErr) {
+            logger.warn({ err: pubErr.message, userId: ws.userId }, 'Failed to publish presence.online on connect');
+          }
+        }
+
+        // 2. Deliver initial online_users snapshot
+        try {
+          const snapshot = await ps.getOnlineSnapshot();
+          if (snapshot.isTruncated) {
+            logger.warn(
+              { count: snapshot.users.length, limit: env.PRESENCE_MAX_SNAPSHOT_USERS },
+              'Active user count exceeds snapshot capacity; suppressing online_users frame'
+            );
+            sendWsSafe(
+              ws,
+              formatWsError({
+                requestId: null,
+                code: 'INTERNAL_ERROR',
+                message: 'Presence snapshot unavailable: active user count exceeds snapshot capacity',
+              })
+            );
+          } else {
+            sendWsSafe(ws, formatWsOnlineUsers({ users: snapshot.users }));
+          }
+        } catch (snapErr) {
+          logger.warn({ err: snapErr.message, userId: ws.userId }, 'Failed to fetch or send online snapshot');
+        }
+
         return res;
       } catch (err) {
         logger.warn({ err: err.message, connectionId: ws.id, userId: ws.userId }, 'Failed to create presence lease');

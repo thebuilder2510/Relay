@@ -149,6 +149,17 @@ export class PresenceService {
   async getActiveUsers(options = {}) {
     return await this.repository.getActiveUsers(options);
   }
+
+  /**
+   * Retrieves an online user snapshot.
+   *
+   * @param {Object} [options={}]
+   * @param {number} [options.limit]
+   * @returns {Promise<{users: string[], isTruncated: boolean}>}
+   */
+  async getOnlineSnapshot(options = {}) {
+    return await this.repository.getOnlineSnapshot(options);
+  }
 }
 
 export const presenceService = new PresenceService();

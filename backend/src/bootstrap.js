@@ -5,6 +5,7 @@ import { createPubSub } from './ws/pubsub.js';
 import { createWebSocketGateway } from './ws/gateway.js';
 import { connectionManager as defaultCm } from './ws/connectionManager.js';
 import { presenceService as defaultPresenceService } from './modules/presence/service.js';
+import { createPresenceSweeper } from './modules/presence/sweeper.js';
 import { redis, redisSubscriber } from './config/redis.js';
 import { pool } from './config/db.js';
 
@@ -72,6 +73,13 @@ export function configureApp({
     presenceService,
   });
 
+  // 5. Create background presence sweeper
+  const presenceSweeper = createPresenceSweeper({
+    presenceService,
+    pubsub,
+    redis: publisher,
+  });
+
   return {
     membershipCache,
     pubsub,
@@ -79,5 +87,6 @@ export function configureApp({
     groupsRepository,
     gateway,
     presenceService,
+    presenceSweeper,
   };
 }

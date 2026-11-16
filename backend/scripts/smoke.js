@@ -43,12 +43,25 @@ const {
   PRESENCE_HEARTBEAT_INTERVAL_MS,
   PRESENCE_LEASE_TTL_SECONDS,
   PRESENCE_TERMINATION_DEADLINE_MS,
+  PRESENCE_SWEEP_INTERVAL_MS,
+  PRESENCE_MAX_SNAPSHOT_USERS,
+  PRESENCE_SWEEP_BATCH_SIZE,
+  PRESENCE_MAX_BATCHES_PER_CYCLE,
+  PRESENCE_CYCLE_BUDGET_MS,
 } = await import('../src/modules/presence/constants.js');
+const { PresenceSweeper, createPresenceSweeper } = await import('../src/modules/presence/sweeper.js');
 const { configureApp } = await import('../src/bootstrap.js');
 const { createMembershipCache } = await import('../src/modules/groups/membershipCache.js');
 const { createGroupsService } = await import('../src/modules/groups/service.js');
 const { groupsRepository } = await import('../src/modules/groups/repository.js');
-const { CHANNEL_MESSAGES, CHANNEL_MEMBERSHIP } = await import('../src/ws/pubsub.js');
+const { CHANNEL_MESSAGES, CHANNEL_MEMBERSHIP, CHANNEL_PRESENCE } = await import('../src/ws/pubsub.js');
+const {
+  formatPubSubPresenceOnline,
+  formatPubSubPresenceOffline,
+  formatWsOnline,
+  formatWsOffline,
+  formatWsOnlineUsers,
+} = await import('../src/ws/validator.js');
 
 const BASE_URL = `http://127.0.0.1:${process.env.PORT}`;
 let server;
@@ -1085,9 +1098,7 @@ async function runSmokeTests() {
     const ws2 = await connectWs({ token: wsToken });
 
     // Malformed JSON test
-    const jsonErrPromise = new Promise((resolve) =>
-      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
-    );
+    const jsonErrPromise = waitForWsMessage(ws2, (m) => m.type === 'error' && m.payload?.code === 'INVALID_JSON');
     ws2.send('{ invalid json payload');
     const jsonErr = await jsonErrPromise;
     assert(jsonErr.type === 'error', 'Malformed JSON returns error event');
@@ -1095,8 +1106,9 @@ async function runSmokeTests() {
     assert(jsonErr.requestId === null, 'Malformed JSON requestId is null');
 
     // Invalid envelope schema (missing requestId)
-    const envErrPromise = new Promise((resolve) =>
-      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
+    const envErrPromise = waitForWsMessage(
+      ws2,
+      (m) => m.type === 'error' && m.payload?.code === 'VALIDATION_ERROR' && m.requestId === null
     );
     ws2.send(JSON.stringify({ type: 'test_event' }));
     const envErr = await envErrPromise;
@@ -1104,18 +1116,21 @@ async function runSmokeTests() {
     assert(envErr.payload.code === 'VALIDATION_ERROR', 'Invalid envelope code is VALIDATION_ERROR');
 
     // Non-snake_case event type
-    const caseErrPromise = new Promise((resolve) =>
-      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
+    const nonSnakeReqId = crypto.randomUUID();
+    const caseErrPromise = waitForWsMessage(
+      ws2,
+      (m) => m.type === 'error' && m.requestId === nonSnakeReqId
     );
-    ws2.send(JSON.stringify({ type: 'notSnakeCase', requestId: crypto.randomUUID(), payload: {} }));
+    ws2.send(JSON.stringify({ type: 'notSnakeCase', requestId: nonSnakeReqId, payload: {} }));
     const caseErr = await caseErrPromise;
     assert(caseErr.type === 'error', 'Non-snake_case event type returns error event');
     assert(caseErr.payload.code === 'VALIDATION_ERROR', 'Non-snake_case code is VALIDATION_ERROR');
 
     // Unknown event type
     const testReqId = crypto.randomUUID();
-    const unknownErrPromise = new Promise((resolve) =>
-      ws2.once('message', (d) => resolve(JSON.parse(d.toString())))
+    const unknownErrPromise = waitForWsMessage(
+      ws2,
+      (m) => m.type === 'error' && m.requestId === testReqId
     );
     ws2.send(JSON.stringify({ type: 'unknown_event_type', requestId: testReqId, payload: {} }));
     const unknownErr = await unknownErrPromise;
@@ -3869,10 +3884,16 @@ async function runSmokeTests() {
     const wsBob13 = await connectWs({ token: token13B });
 
     const aliceFrames = [];
-    wsAlice13.on('message', (data) => aliceFrames.push(JSON.parse(data.toString())));
+    wsAlice13.on('message', (data) => {
+      const p = JSON.parse(data.toString());
+      if (p.type !== 'online_users' && p.type !== 'online' && p.type !== 'offline') aliceFrames.push(p);
+    });
 
     const bobFrames = [];
-    wsBob13.on('message', (data) => bobFrames.push(JSON.parse(data.toString())));
+    wsBob13.on('message', (data) => {
+      const p = JSON.parse(data.toString());
+      if (p.type !== 'online_users' && p.type !== 'online' && p.type !== 'offline') bobFrames.push(p);
+    });
 
     // Alice sends typing to Bob
     wsAlice13.send(JSON.stringify({
@@ -3968,7 +3989,10 @@ async function runSmokeTests() {
     // -------------------------------------------------------------------------
     const wsCharlie13 = await connectWs({ token: token13C });
     const charlieFrames = [];
-    wsCharlie13.on('message', (data) => charlieFrames.push(JSON.parse(data.toString())));
+    wsCharlie13.on('message', (data) => {
+      const p = JSON.parse(data.toString());
+      if (p.type !== 'online_users' && p.type !== 'online' && p.type !== 'offline') charlieFrames.push(p);
+    });
 
     aliceFrames.length = 0;
     bobFrames.length = 0;
@@ -4014,7 +4038,10 @@ async function runSmokeTests() {
     // -------------------------------------------------------------------------
     const wsDavid13 = await connectWs({ token: token13D });
     const davidFrames = [];
-    wsDavid13.on('message', (data) => davidFrames.push(JSON.parse(data.toString())));
+    wsDavid13.on('message', (data) => {
+      const p = JSON.parse(data.toString());
+      if (p.type !== 'online_users' && p.type !== 'online' && p.type !== 'offline') davidFrames.push(p);
+    });
 
     const davidReqId = crypto.randomUUID();
     wsDavid13.send(JSON.stringify({
@@ -5476,6 +5503,796 @@ async function runSmokeTests() {
     assert(semMissing.operationPerformed === 0, 'Check 20: Read-only missing lease operationPerformed is 0');
 
     console.log('[smoke] Cleaned up Section 18 test presence keys and users');
+
+    // =========================================================================
+    // SECTION 19: TASK-016 Presence Sweeper, Online Snapshots, and Pub/Sub Presence Events
+    // =========================================================================
+    console.log('[smoke] Starting Section 19: TASK-016 Presence Sweeper, Snapshots, and Pub/Sub Events...');
+
+    // -------------------------------------------------------------------------
+    // Check 1: Snapshot - Empty State
+    // -------------------------------------------------------------------------
+    const initialActiveUsers = await redis.zrange(PRESENCE_ACTIVE_USERS_KEY, 0, -1);
+    if (initialActiveUsers.length > 0) {
+      await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, ...initialActiveUsers);
+    }
+    const snap1 = await presenceService.getOnlineSnapshot();
+    assert(Array.isArray(snap1.users), 'Check 1: Snapshot users is an array');
+    assert(snap1.users.length === 0, 'Check 1: Snapshot users array is empty when no users active');
+    assert(snap1.isTruncated === false, 'Check 1: Snapshot isTruncated is false in empty state');
+
+    // -------------------------------------------------------------------------
+    // Check 2: Snapshot - Expiry Filtering
+    // -------------------------------------------------------------------------
+    const timeRes19 = await redis.time();
+    const currentNowMs19 = Number(timeRes19[0]) * 1000 + Math.floor(Number(timeRes19[1]) / 1000);
+
+    const userFuture = crypto.randomUUID();
+    const userPast = crypto.randomUUID();
+    const userExact = crypto.randomUUID();
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, currentNowMs19 + 60000, userFuture);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, currentNowMs19 - 5000, userPast);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, currentNowMs19, userExact);
+
+    const snap2 = await presenceService.getOnlineSnapshot();
+    assert(snap2.users.includes(userFuture) === true, 'Check 2: Unexpired user with future score is included');
+    assert(snap2.users.includes(userPast) === false, 'Check 2: Expired candidate with score < nowMs is strictly excluded');
+    assert(snap2.users.includes(userExact) === false, 'Check 2: Candidate with score == nowMs is strictly excluded');
+    assert(snap2.isTruncated === false, 'Check 2: isTruncated is false when below limit');
+
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userFuture, userPast, userExact);
+
+    // -------------------------------------------------------------------------
+    // Check 3: Snapshot - Capacity Overflow Handling
+    // -------------------------------------------------------------------------
+    const userCapA = crypto.randomUUID();
+    const userCapB = crypto.randomUUID();
+    const userCapC = crypto.randomUUID();
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, currentNowMs19 + 60000, userCapA);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, currentNowMs19 + 60000, userCapB);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, currentNowMs19 + 60000, userCapC);
+
+    const snap3 = await presenceService.getOnlineSnapshot({ limit: 2 });
+    assert(snap3.isTruncated === true, 'Check 3: getOnlineSnapshot reports isTruncated true when count > limit');
+    assert(snap3.users.length === 2, 'Check 3: Returned users array capped at limit');
+
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userCapA, userCapB, userCapC);
+
+    // -------------------------------------------------------------------------
+    // Check 4: Snapshot - Missing Index Entry Behavior
+    // -------------------------------------------------------------------------
+    const userMissing = crypto.randomUUID();
+    const connMissing = crypto.randomUUID();
+    await presenceService.createLease(userMissing, connMissing);
+
+    // Artificially remove user from active_users
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userMissing);
+    const snap4Before = await presenceService.getOnlineSnapshot();
+    assert(snap4Before.users.includes(userMissing) === false, 'Check 4: User deleted from active_users is omitted from snapshot');
+
+    // Trigger heartbeat refreshLease
+    const refreshRes4 = await presenceService.refreshLease(userMissing, connMissing);
+    assert(refreshRes4.status === 'REFRESHED', 'Check 4: refreshLease successfully refreshed valid lease');
+    const snap4After = await presenceService.getOnlineSnapshot();
+    assert(snap4After.users.includes(userMissing) === true, 'Check 4: Heartbeat refresh restored user to active_users and snapshot');
+
+    await presenceService.removeLease(userMissing, connMissing);
+
+    // -------------------------------------------------------------------------
+    // Check 5: Connect - Snapshot Dispatch
+    // -------------------------------------------------------------------------
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999916%'");
+    const pwHash16 = await hashPassword('Password123!');
+    const { rows: [user16A] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Alice 16A', '+19999160001', $1)
+       RETURNING id, name, number;`,
+      [pwHash16]
+    );
+    const token16A = signToken(user16A.id);
+
+    const ws16A = await connectWs({ token: token16A });
+    const snapshotFrame16A = await waitForWsMessage(ws16A, (m) => m.type === 'online_users');
+
+    assert(snapshotFrame16A !== null, 'Check 5: Connecting socket received initial frame');
+    assert(snapshotFrame16A.type === 'online_users', 'Check 5: Initial frame type is online_users');
+    assert(Array.isArray(snapshotFrame16A.payload?.users), 'Check 5: online_users payload contains users array');
+
+    // -------------------------------------------------------------------------
+    // Check 6: Connect - Zero-to-One Online Broadcast
+    // -------------------------------------------------------------------------
+    const { rows: [user16B] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Bob 16B', '+19999160002', $1)
+       RETURNING id, name, number;`,
+      [pwHash16]
+    );
+    const token16B = signToken(user16B.id);
+
+    let onlineEventReceived = null;
+    const onlineHandler6 = (data) => {
+      try {
+        const parsed = JSON.parse(data.toString());
+        if (parsed.type === 'online' && parsed.payload?.userId === user16B.id) {
+          onlineEventReceived = parsed;
+        }
+      } catch {}
+    };
+    ws16A.on('message', onlineHandler6);
+
+    const ws16B_1 = await connectWs({ token: token16B });
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert(onlineEventReceived !== null, 'Check 6: Zero-to-one connection broadcasted online event to other sockets');
+    assert(onlineEventReceived.payload.userId === user16B.id, 'Check 6: Online event payload contains correct userId');
+    ws16A.removeListener('message', onlineHandler6);
+
+    // -------------------------------------------------------------------------
+    // Check 7: Connect - Secondary Connection Suppression
+    // -------------------------------------------------------------------------
+    let duplicateOnlineReceived = null;
+    const onlineHandler7 = (data) => {
+      try {
+        const parsed = JSON.parse(data.toString());
+        if (parsed.type === 'online' && parsed.payload?.userId === user16B.id) {
+          duplicateOnlineReceived = parsed;
+        }
+      } catch {}
+    };
+    ws16A.on('message', onlineHandler7);
+
+    const ws16B_2 = await connectWs({ token: token16B });
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert(duplicateOnlineReceived === null, 'Check 7: Secondary connection did not emit duplicate online event');
+    ws16A.removeListener('message', onlineHandler7);
+
+    // -------------------------------------------------------------------------
+    // Check 8: Disconnect - Partial Disconnect Suppression
+    // -------------------------------------------------------------------------
+    let offlineEventReceived = null;
+    const offlineHandler8 = (data) => {
+      try {
+        const parsed = JSON.parse(data.toString());
+        if (parsed.type === 'offline' && parsed.payload?.userId === user16B.id) {
+          offlineEventReceived = parsed;
+        }
+      } catch {}
+    };
+    ws16A.on('message', offlineHandler8);
+
+    ws16B_2.close();
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert(offlineEventReceived === null, 'Check 8: Partial disconnect did not emit offline event');
+
+    // -------------------------------------------------------------------------
+    // Check 9: Disconnect - One-to-Zero Offline Broadcast
+    // -------------------------------------------------------------------------
+    ws16B_1.close();
+    await new Promise((r) => setTimeout(r, 150));
+
+    assert(offlineEventReceived !== null, 'Check 9: One-to-zero disconnect broadcasted offline event');
+    assert(offlineEventReceived.payload.userId === user16B.id, 'Check 9: Offline event payload contains correct userId');
+    ws16A.removeListener('message', offlineHandler8);
+
+    // -------------------------------------------------------------------------
+    // Check 10: Sweeper - Discovery & Offline Cleanup
+    // -------------------------------------------------------------------------
+    const userSwept10 = crypto.randomUUID();
+    const timeNow10 = await redis.time();
+    const nowMs10 = Number(timeNow10[0]) * 1000 + Math.floor(Number(timeNow10[1]) / 1000);
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs10 - 10000, userSwept10);
+
+    let sweptOfflineReceived = null;
+    const offlineHandler10 = (data) => {
+      try {
+        const parsed = JSON.parse(data.toString());
+        if (parsed.type === 'offline' && parsed.payload?.userId === userSwept10) {
+          sweptOfflineReceived = parsed;
+        }
+      } catch {}
+    };
+    ws16A.on('message', offlineHandler10);
+
+    const testSweeper = createPresenceSweeper({
+      presenceService,
+      presenceRepository,
+      pubsub,
+      redis,
+    });
+
+    await testSweeper.runCycle();
+    await new Promise((r) => setTimeout(r, 100));
+
+    const scoreAfterSweep = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userSwept10);
+    assert(scoreAfterSweep === null, 'Check 10: Expired candidate removed from active_users by sweeper');
+    assert(sweptOfflineReceived !== null, 'Check 10: Offline transition broadcasted to connected sockets on sweep');
+    ws16A.removeListener('message', offlineHandler10);
+
+    // -------------------------------------------------------------------------
+    // Check 11: Sweeper - Valid Candidate Rescheduling
+    // -------------------------------------------------------------------------
+    const userResched11 = crypto.randomUUID();
+    const connValid11 = crypto.randomUUID();
+    const timeNow11 = await redis.time();
+    const nowMs11 = Number(timeNow11[0]) * 1000 + Math.floor(Number(timeNow11[1]) / 1000);
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs11 - 10000, userResched11);
+    await redis.zadd(getUserConnsKey(userResched11), nowMs11 + 60000, connValid11);
+    await redis.set(getConnKey(connValid11), userResched11);
+
+    let reschedOfflineReceived = null;
+    const offlineHandler11 = (data) => {
+      try {
+        const parsed = JSON.parse(data.toString());
+        if (parsed.type === 'offline' && parsed.payload?.userId === userResched11) {
+          reschedOfflineReceived = parsed;
+        }
+      } catch {}
+    };
+    ws16A.on('message', offlineHandler11);
+
+    await testSweeper.runCycle();
+    await new Promise((r) => setTimeout(r, 100));
+
+    const scoreAfterResched = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userResched11);
+    assert(scoreAfterResched !== null && Number(scoreAfterResched) > nowMs11, 'Check 11: Candidate with valid leases rescheduled to future score');
+    assert(reschedOfflineReceived === null, 'Check 11: Rescheduled candidate emitted zero offline events');
+    ws16A.removeListener('message', offlineHandler11);
+
+    await redis.del(getUserConnsKey(userResched11), getConnKey(connValid11));
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userResched11);
+
+    // -------------------------------------------------------------------------
+    // Check 12: Sweeper - Individual Candidate Failure Isolation & Ambiguous Outcome Handling
+    // -------------------------------------------------------------------------
+    // Sub-case 1: Redis executes Lua script but response is lost (committed mutation)
+    const userFail12A1 = crypto.randomUUID();
+    const userPass12B1 = crypto.randomUUID();
+    // Sub-case 2: Redis never executes Lua script (uncommitted mutation)
+    const userFail12A2 = crypto.randomUUID();
+    const userPass12B2 = crypto.randomUUID();
+
+    const timeNow12 = await redis.time();
+    const nowMs12 = Number(timeNow12[0]) * 1000 + Math.floor(Number(timeNow12[1]) / 1000);
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs12 - 10000, userFail12A1);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs12 - 8000, userPass12B1);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs12 - 6000, userFail12A2);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs12 - 4000, userPass12B2);
+
+    const origSweepUser12 = presenceService.sweepUser.bind(presenceService);
+    let fail12A1Called = false;
+    let fail12A2Called = false;
+
+    presenceService.sweepUser = async (userId, opts) => {
+      if (userId === userFail12A1) {
+        fail12A1Called = true;
+        // Redis executes Lua script, mutating sorted set, but client drops response
+        await origSweepUser12(userId, opts);
+        throw new Error('Simulated network exception on Redis response (executed)');
+      }
+      if (userId === userFail12A2) {
+        fail12A2Called = true;
+        // Network exception before Redis executes (unexecuted)
+        throw new Error('Simulated network exception before Redis call (never executed)');
+      }
+      return origSweepUser12(userId, opts);
+    };
+
+    await testSweeper.runCycle();
+    presenceService.sweepUser = origSweepUser12;
+
+    assert(fail12A1Called === true, 'Check 12: Candidate A1 (response lost) sweepUser was invoked');
+    assert(fail12A2Called === true, 'Check 12: Candidate A2 (never executed) sweepUser was invoked');
+
+    const score12A1 = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userFail12A1);
+    assert(score12A1 === null, 'Check 12: Candidate A1 committed in Redis despite network response error');
+
+    const score12B1 = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userPass12B1);
+    assert(score12B1 === null, 'Check 12: Subsequent candidate B1 swept without being skipped after committed error');
+
+    const score12A2 = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userFail12A2);
+    assert(score12A2 !== null, 'Check 12: Candidate A2 remained in Redis after uncommitted network error');
+
+    const score12B2 = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userPass12B2);
+    assert(score12B2 === null, 'Check 12: Subsequent candidate B2 swept without being skipped after uncommitted error');
+
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userFail12A2);
+
+    // -------------------------------------------------------------------------
+    // Check 13: Sweeper - Offline Publish Failure Isolation
+    // -------------------------------------------------------------------------
+    const userFail13 = crypto.randomUUID();
+    const timeNow13 = await redis.time();
+    const nowMs13 = Number(timeNow13[0]) * 1000 + Math.floor(Number(timeNow13[1]) / 1000);
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs13 - 10000, userFail13);
+
+    const origPublishOffline13 = pubsub.publishPresenceOffline.bind(pubsub);
+    let pub13Called = false;
+    pubsub.publishPresenceOffline = async (args) => {
+      if (args.userId === userFail13) {
+        pub13Called = true;
+        throw new Error('Simulated Pub/Sub publish failure');
+      }
+      return origPublishOffline13(args);
+    };
+
+    await testSweeper.runCycle();
+    pubsub.publishPresenceOffline = origPublishOffline13;
+
+    assert(pub13Called === true, 'Check 13: publishPresenceOffline was invoked');
+    const score13 = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userFail13);
+    assert(score13 === null, 'Check 13: Candidate remains cleanly removed in Redis despite publication error');
+
+    // -------------------------------------------------------------------------
+    // Check 14: Sweeper - Starvation Reduction & Guard-Driven Offset Advancement
+    // -------------------------------------------------------------------------
+    const userStubborn14 = crypto.randomUUID();
+    const userVictim14 = crypto.randomUUID();
+    const timeNow14 = await redis.time();
+    const nowMs14 = Number(timeNow14[0]) * 1000 + Math.floor(Number(timeNow14[1]) / 1000);
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs14 - 10000, userStubborn14);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs14 - 5000, userVictim14);
+
+    const starvationSweeper = createPresenceSweeper({
+      presenceService,
+      presenceRepository,
+      pubsub,
+      redis,
+      batchSize: 1,
+      maxBatchesPerCycle: 3,
+    });
+
+    const origSweep14 = presenceService.sweepUser.bind(presenceService);
+    let stubbornAttempts = 0;
+    presenceService.sweepUser = async (userId, opts) => {
+      if (userId === userStubborn14) {
+        stubbornAttempts++;
+        throw new Error('Simulated persistent error for stubborn candidate');
+      }
+      return origSweep14(userId, opts);
+    };
+
+    await starvationSweeper.runCycle();
+    presenceService.sweepUser = origSweep14;
+
+    assert(stubbornAttempts === 1, 'Check 14: Stubborn candidate was evaluated exactly once in the cycle');
+    const victimScore14 = await redis.zscore(PRESENCE_ACTIVE_USERS_KEY, userVictim14);
+    assert(victimScore14 === null, 'Check 14: Offset was advanced past stubborn candidate to evaluate and sweep victim candidate');
+
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userStubborn14);
+
+    // -------------------------------------------------------------------------
+    // Check 15: Sweeper - Mid-Batch Cycle Budget Guard
+    // -------------------------------------------------------------------------
+    const budgetSweeper = createPresenceSweeper({
+      presenceService,
+      presenceRepository,
+      pubsub,
+      redis,
+      cycleBudgetMs: 40,
+      batchSize: 10,
+    });
+
+    const userBudget1 = crypto.randomUUID();
+    const userBudget2 = crypto.randomUUID();
+    const timeNow15 = await redis.time();
+    const nowMs15 = Number(timeNow15[0]) * 1000 + Math.floor(Number(timeNow15[1]) / 1000);
+
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs15 - 10000, userBudget1);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs15 - 5000, userBudget2);
+
+    const origSweep15 = presenceService.sweepUser.bind(presenceService);
+    let processedCount15 = 0;
+    presenceService.sweepUser = async (userId, opts) => {
+      processedCount15++;
+      await new Promise((r) => setTimeout(r, 60));
+      return origSweep15(userId, opts);
+    };
+
+    await budgetSweeper.runCycle();
+    presenceService.sweepUser = origSweep15;
+
+    assert(processedCount15 === 1, 'Check 15: Sweeper stopped candidate loop when cycle budget exceeded');
+    await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userBudget1, userBudget2);
+
+    // -------------------------------------------------------------------------
+    // Check 16: Sweeper - Re-entrancy & Terminal Lifecycle
+    // -------------------------------------------------------------------------
+    const lifeSweeper = createPresenceSweeper({
+      presenceService,
+      presenceRepository,
+      pubsub,
+      redis,
+    });
+
+    assert(lifeSweeper.getState() === 'INITIAL', 'Check 16: Initial state is INITIAL');
+    const start1 = lifeSweeper.start();
+    assert(start1 === true && lifeSweeper.getState() === 'RUNNING', 'Check 16: start() transitions to RUNNING');
+    const start2 = lifeSweeper.start();
+    assert(start2 === true, 'Check 16: Repeated start() is idempotent');
+
+    const stopP1 = lifeSweeper.stop();
+    const stopP2 = lifeSweeper.stop();
+    assert(stopP1 === stopP2, 'Check 16: Repeated stop() returns identical stored promise');
+    await stopP1;
+    assert(lifeSweeper.getState() === 'TERMINATED', 'Check 16: Settled state is TERMINATED');
+
+    const startAfterStop = lifeSweeper.start();
+    assert(startAfterStop === false, 'Check 16: start() on terminated sweeper safely returns false');
+    assert(lifeSweeper.getState() === 'TERMINATED', 'Check 16: State remains TERMINATED after restart attempt');
+
+    const freshLifeSweeper = createPresenceSweeper({
+      presenceService,
+      presenceRepository,
+      pubsub,
+      redis,
+    });
+    const stopBeforeStartP1 = freshLifeSweeper.stop();
+    const stopBeforeStartP2 = freshLifeSweeper.stop();
+    assert(stopBeforeStartP1 === stopBeforeStartP2, 'Check 16: Repeated stop() before start() returns identical promise');
+    await stopBeforeStartP1;
+    assert(freshLifeSweeper.getState() === 'TERMINATED', 'Check 16: stop() before start() immediately transitions to TERMINATED');
+
+    // -------------------------------------------------------------------------
+    // Check 17: Sweeper - Redis Outage & Recovery
+    // -------------------------------------------------------------------------
+    const brokenRedisMock = {
+      time: async () => {
+        throw new Error('Redis connection refused: ECONNREFUSED');
+      },
+    };
+    const outageSweeper = createPresenceSweeper({
+      presenceService,
+      presenceRepository,
+      pubsub,
+      redis: brokenRedisMock,
+    });
+
+    let outageThrew = false;
+    try {
+      await outageSweeper.runCycle();
+    } catch (err) {
+      outageThrew = true;
+    }
+    assert(outageThrew === false, 'Check 17: Sweeper handled Redis outage gracefully without throwing');
+
+    // -------------------------------------------------------------------------
+    // Check 18: Pub/Sub - Payload Validation & Cross-Instance Routing
+    // -------------------------------------------------------------------------
+    server2 = http.createServer(app);
+    const sub18_2 = createRedisClient();
+    const connMgr18_2 = new ConnectionManager();
+    const cache18_2 = createMembershipCache();
+    const pubsub18_2 = createPubSub({
+      publisher: redis,
+      subscriber: sub18_2,
+      connectionManager: connMgr18_2,
+      membershipCache: cache18_2,
+    });
+    await pubsub18_2.start();
+
+    const { rows: [testUser18] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('User 18', '+19999160018', $1)
+       RETURNING id, name, number;`,
+      [pwHash16]
+    );
+    const token18 = signToken(testUser18.id);
+
+    gateway2 = createWebSocketGateway({
+      server: server2,
+      pubsub: pubsub18_2,
+      connectionManager: connMgr18_2,
+      membershipCache: cache18_2,
+      groupsService,
+      presenceService,
+    });
+
+    await new Promise((resolve) => server2.listen(0, resolve));
+    const port2 = server2.address().port;
+
+    const ws18_gateway2 = await connectWs({ token: token18, port: port2 });
+
+    const crossUserId = crypto.randomUUID();
+    const crossOnlinePromise = waitForWsMessage(
+      ws18_gateway2,
+      (m) => m.type === 'online' && m.payload?.userId === crossUserId
+    );
+
+    await pubsub.publishPresenceOnline({ userId: crossUserId });
+    const crossOnlineEvent = await crossOnlinePromise;
+
+    assert(crossOnlineEvent !== null, 'Check 18: Gateway 2 received cross-instance presence.online');
+    assert(crossOnlineEvent.type === 'online', 'Check 18: Cross-instance event type is online');
+    assert(crossOnlineEvent.payload?.userId === crossUserId, 'Check 18: Cross-instance payload has correct userId');
+
+    await redis.publish(CHANNEL_PRESENCE, '{bad-json');
+    await redis.publish(CHANNEL_PRESENCE, JSON.stringify({ event: 'presence.online', version: 99, payload: { userId: crossUserId } }));
+    await redis.publish(CHANNEL_PRESENCE, JSON.stringify({ event: 'presence.online', version: 1, payload: { userId: 'not-a-uuid' } }));
+    await new Promise((r) => setTimeout(r, 60));
+
+    assert(ws18_gateway2.readyState === WebSocket.OPEN, 'Check 18: Malformed Pub/Sub payloads dropped safely without terminating sockets');
+    ws18_gateway2.close();
+    await pubsub18_2.close();
+    await gateway2.closeGateway().catch(() => {});
+    gateway2 = null;
+    await new Promise((resolve) => server2.close(resolve)).catch(() => {});
+    server2 = null;
+
+    // -------------------------------------------------------------------------
+    // Check 19: Sweeper - Shutdown During Active Sweep (In-Flight Settlement & Ordering)
+    // -------------------------------------------------------------------------
+    const userInFlight19 = crypto.randomUUID();
+    const userSecondCandidate19 = crypto.randomUUID();
+    const timeNow19 = await redis.time();
+    const nowMs19 = Number(timeNow19[0]) * 1000 + Math.floor(Number(timeNow19[1]) / 1000);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs19 - 10000, userInFlight19);
+    await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs19 - 8000, userSecondCandidate19);
+
+    const inFlightSweeper = createPresenceSweeper({
+      presenceService,
+      presenceRepository,
+      pubsub,
+      redis,
+    });
+    inFlightSweeper.start();
+
+    let sweepStartedPromiseResolve;
+    const sweepStartedPromise = new Promise((res) => { sweepStartedPromiseResolve = res; });
+    let releaseSweepResolve;
+    const releaseSweepPromise = new Promise((res) => { releaseSweepResolve = res; });
+    let sweepReleased = false;
+
+    const releaseHold = () => {
+      if (!sweepReleased && releaseSweepResolve) {
+        sweepReleased = true;
+        releaseSweepResolve();
+      }
+    };
+
+    let stopInitiated = false;
+    let dispatchedAfterStop = false;
+
+    const origSweep19 = presenceService.sweepUser.bind(presenceService);
+    presenceService.sweepUser = async (userId, opts) => {
+      if (stopInitiated && userId === userSecondCandidate19) {
+        dispatchedAfterStop = true;
+      }
+      if (userId === userInFlight19) {
+        sweepStartedPromiseResolve();
+        await releaseSweepPromise;
+      }
+      return origSweep19(userId, opts);
+    };
+
+    let cyclePromise19 = null;
+    let shutdownPipelinePromise = null;
+
+    try {
+      cyclePromise19 = inFlightSweeper.runCycle();
+      await sweepStartedPromise;
+
+      stopInitiated = true;
+      let stopResolved19 = false;
+
+      const rawStopP19 = inFlightSweeper.stop();
+      const stopP19_duplicate = inFlightSweeper.stop();
+
+      // Verify repeated stop() calls return the exact same promise
+      assert(rawStopP19 === stopP19_duplicate, 'Check 19: Repeated stop() calls return the exact same promise');
+
+      let pubsubTeardownStartedAt = null;
+      let redisTeardownStartedAt = null;
+      let stopSettledAt = null;
+
+      const stopP19 = rawStopP19.then(() => {
+        stopResolved19 = true;
+        stopSettledAt = Date.now();
+      });
+
+      // Instrument dependencies to verify the actual production shutdown orchestration in backend/src/index.js
+      const { createShutdownHandler } = await import('../src/index.js');
+
+      const instrumentedPubSub19 = {
+        close: async () => {
+          pubsubTeardownStartedAt = Date.now();
+        },
+      };
+
+      const instrumentedRedis19 = {
+        status: 'ready',
+        quit: async () => {
+          redisTeardownStartedAt = Date.now();
+        },
+      };
+
+      const actualShutdown19 = createShutdownHandler({
+        server: null,
+        gateway: null,
+        presenceSweeper: inFlightSweeper,
+        pubsub: instrumentedPubSub19,
+        pool: null,
+        redis: instrumentedRedis19,
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+
+      // Invoke the actual production shutdown orchestration
+      shutdownPipelinePromise = actualShutdown19('SIGTERM');
+
+      await new Promise((r) => setTimeout(r, 50));
+      assert(stopResolved19 === false, 'Check 19: stop() remains pending while in-flight Redis operation is active');
+      assert(pubsubTeardownStartedAt === null, 'Check 19: Pub/Sub teardown does not begin before stop() resolves');
+      assert(redisTeardownStartedAt === null, 'Check 19: Redis teardown does not begin before stop() resolves');
+
+      // Release in-flight Redis operation to allow the active cycle to complete
+      releaseHold();
+
+      await stopP19;
+      await cyclePromise19;
+      await shutdownPipelinePromise;
+
+      assert(stopResolved19 === true, 'Check 19: stop() resolved once in-flight Redis operation settled');
+      assert(pubsubTeardownStartedAt !== null && pubsubTeardownStartedAt >= stopSettledAt, 'Check 19: Pub/Sub teardown occurred strictly after sweeper settled');
+      assert(redisTeardownStartedAt !== null && redisTeardownStartedAt >= stopSettledAt, 'Check 19: Redis teardown occurred strictly after sweeper settled');
+      assert(dispatchedAfterStop === false, 'Check 19: No additional sweepUser candidate was dispatched after stop() began');
+      assert(inFlightSweeper.getState() === 'TERMINATED', 'Check 19: Sweeper reached TERMINATED after in-flight settlement');
+    } finally {
+      // 1. Ensure the held Redis operation is unconditionally released so background promises do not hang
+      releaseHold();
+
+      // 2. Safely await active cycle, sweeper stop, and shutdown pipeline
+      if (cyclePromise19) {
+        await cyclePromise19.catch(() => {});
+      }
+      if (inFlightSweeper) {
+        await inFlightSweeper.stop().catch(() => {});
+      }
+      if (shutdownPipelinePromise) {
+        await shutdownPipelinePromise.catch(() => {});
+      }
+
+      // 3. Restore the original presenceService.sweepUser
+      presenceService.sweepUser = origSweep19;
+
+      // 4. Clean up test keys from Redis
+      await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, userInFlight19, userSecondCandidate19).catch(() => {});
+    }
+
+    // -------------------------------------------------------------------------
+    // Check 20: Pub/Sub - restoreSubscriptions Unit Verification (All 3 Channels & Simulated Events)
+    // -------------------------------------------------------------------------
+    const mockSub20 = createRedisClient();
+    const mockCache20 = createMembershipCache();
+    const mockPubSub20 = createPubSub({
+      publisher: redis,
+      subscriber: mockSub20,
+      connectionManager: new ConnectionManager(),
+      membershipCache: mockCache20,
+    });
+    await mockPubSub20.start();
+
+    assert(mockPubSub20.isSubscribedTo(CHANNEL_MESSAGES) === true, 'Check 20: CHANNEL_MESSAGES subscribed');
+    assert(mockPubSub20.isSubscribedTo(CHANNEL_MEMBERSHIP) === true, 'Check 20: CHANNEL_MEMBERSHIP subscribed');
+    assert(mockPubSub20.isSubscribedTo(CHANNEL_PRESENCE) === true, 'Check 20: CHANNEL_PRESENCE subscribed');
+
+    mockSub20.emit('close');
+    assert(mockPubSub20.isSubscribedTo(CHANNEL_PRESENCE) === false, 'Check 20: Subscriptions cleared on disconnect');
+
+    mockSub20.emit('ready');
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert(mockPubSub20.isSubscribedTo(CHANNEL_MESSAGES) === true, 'Check 20: CHANNEL_MESSAGES restored');
+    assert(mockPubSub20.isSubscribedTo(CHANNEL_MEMBERSHIP) === true, 'Check 20: CHANNEL_MEMBERSHIP restored');
+    assert(mockPubSub20.isSubscribedTo(CHANNEL_PRESENCE) === true, 'Check 20: CHANNEL_PRESENCE restored');
+
+    await mockPubSub20.close();
+
+    // -------------------------------------------------------------------------
+    // Check 21: Pub/Sub - Actual Redis Subscriber Disconnection & Reconnection Integration
+    // -------------------------------------------------------------------------
+    const recSub21 = createRedisClient();
+    const recCache21 = createMembershipCache();
+    const recCm21 = new ConnectionManager();
+    const recPubSub21 = createPubSub({
+      publisher: redis,
+      subscriber: recSub21,
+      connectionManager: recCm21,
+      membershipCache: recCache21,
+    });
+    await recPubSub21.start();
+    assert(recPubSub21.isSubscribedTo(CHANNEL_PRESENCE) === true, 'Check 21: Initial CHANNEL_PRESENCE subscribed');
+
+    recSub21.disconnect();
+    await new Promise((r) => setTimeout(r, 50));
+    assert(recPubSub21.isSubscribedTo(CHANNEL_PRESENCE) === false, 'Check 21: Disconnect cleared active subscriptions over the wire');
+
+    await recSub21.connect();
+    await new Promise((r) => setTimeout(r, 120));
+
+    assert(recSub21.status === 'ready', 'Check 21: Real subscriber client reached ready state');
+    assert(recPubSub21.isSubscribedTo(CHANNEL_PRESENCE) === true, 'Check 21: CHANNEL_PRESENCE restored after genuine reconnection');
+
+    let livePresenceReceived21 = null;
+    recCm21.register({
+      id: crypto.randomUUID(),
+      userId: user16A.id,
+      clientIp: '127.0.0.1',
+      readyState: WebSocket.OPEN,
+      send: (data) => {
+        try {
+          livePresenceReceived21 = JSON.parse(data);
+        } catch {}
+      },
+    });
+
+    const liveTestUser21 = crypto.randomUUID();
+    await redis.publish(CHANNEL_PRESENCE, formatPubSubPresenceOnline({ userId: liveTestUser21 }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert(livePresenceReceived21 !== null, 'Check 21: Event received and dispatched to socket over reconnected subscriber');
+    assert(livePresenceReceived21.payload?.userId === liveTestUser21, 'Check 21: Event payload matches published userId');
+
+    await recPubSub21.close();
+
+    // -------------------------------------------------------------------------
+    // Check 22: Snapshot/Event Initialization Race - Event Inversion & Reconnection
+    // -------------------------------------------------------------------------
+    const raceUser22 = crypto.randomUUID();
+    const timeNow22 = await redis.time();
+    const nowMs22 = Number(timeNow22[0]) * 1000 + Math.floor(Number(timeNow22[1]) / 1000);
+
+    try {
+      // 1. Insert raceUser22 into active_users with a future expiry score
+      await redis.zadd(PRESENCE_ACTIVE_USERS_KEY, nowMs22 + 60000, raceUser22);
+
+      // Verify user is in Redis snapshot
+      const initialSnap22 = await presenceService.getOnlineSnapshot();
+      assert(initialSnap22.users.includes(raceUser22) === true, 'Check 22: Active user present in initial Redis snapshot');
+
+      // 2. Simulate an offline event arriving before the initial snapshot
+      const clientPresenceSet = new Set();
+      const offlineFrame22 = { type: 'offline', payload: { userId: raceUser22 } };
+      clientPresenceSet.delete(offlineFrame22.payload.userId);
+
+      // 3. Simulate the initial snapshot containing raceUser22
+      for (const u of initialSnap22.users) {
+        clientPresenceSet.add(u);
+      }
+
+      // 4. Verify the client Set incorrectly retains the user as online
+      assert(clientPresenceSet.has(raceUser22) === true, 'Check 22: Client set retains user as online due to race inversion (documented limitation)');
+
+      // 5. Remove raceUser22 from active_users to represent the user going offline
+      await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, raceUser22);
+
+      // 6. Obtain a fresh snapshot using the actual presence service
+      const freshSnapshot22 = await presenceService.getOnlineSnapshot();
+
+      // 7. Rebuild the client Set from that snapshot
+      clientPresenceSet.clear();
+      for (const u of freshSnapshot22.users) {
+        clientPresenceSet.add(u);
+      }
+
+      // 8. Verify raceUser22 is absent
+      assert(clientPresenceSet.has(raceUser22) === false, 'Check 22: Reconnection restores accurate snapshot without stale user');
+    } finally {
+      await redis.zrem(PRESENCE_ACTIVE_USERS_KEY, raceUser22).catch(() => {});
+    }
+
+    // Teardown Section 19 resources
+    ws16A.close();
+    await new Promise((r) => setTimeout(r, 50));
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999916%'");
+    console.log('[smoke] Cleaned up Section 19 test users, keys, and sockets');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;

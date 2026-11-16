@@ -624,3 +624,96 @@ export function formatPubSubReadMessages({ recipientUserId, messageIds }) {
     },
   });
 }
+
+/**
+ * Strict schema for presence Pub/Sub event payloads.
+ */
+export const presencePubSubPayloadSchema = z
+  .object({
+    userId: z.string().uuid('userId must be a valid UUID'),
+  })
+  .strict();
+
+/**
+ * Formats a versioned presence.online Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {string} params.userId - Online user UUID
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubPresenceOnline({ userId }) {
+  return JSON.stringify({
+    event: 'presence.online',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      userId,
+    },
+  });
+}
+
+/**
+ * Formats a versioned presence.offline Pub/Sub event envelope for Redis publication.
+ *
+ * @param {Object} params
+ * @param {string} params.userId - Offline user UUID
+ * @returns {string} Serialized JSON envelope
+ */
+export function formatPubSubPresenceOffline({ userId }) {
+  return JSON.stringify({
+    event: 'presence.offline',
+    version: 1,
+    occurredAt: new Date().toISOString(),
+    payload: {
+      userId,
+    },
+  });
+}
+
+/**
+ * Formats an outbound online_users snapshot frame for connecting clients.
+ *
+ * @param {Object} params
+ * @param {Array<string>} params.users - List of active user UUIDs
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsOnlineUsers({ users }) {
+  return JSON.stringify({
+    type: 'online_users',
+    payload: {
+      users,
+    },
+  });
+}
+
+/**
+ * Formats an outbound real-time online transition frame.
+ *
+ * @param {Object} params
+ * @param {string} params.userId - Online user UUID
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsOnline({ userId }) {
+  return JSON.stringify({
+    type: 'online',
+    payload: {
+      userId,
+    },
+  });
+}
+
+/**
+ * Formats an outbound real-time offline transition frame.
+ *
+ * @param {Object} params
+ * @param {string} params.userId - Offline user UUID
+ * @returns {string} Serialized JSON frame
+ */
+export function formatWsOffline({ userId }) {
+  return JSON.stringify({
+    type: 'offline',
+    payload: {
+      userId,
+    },
+  });
+}

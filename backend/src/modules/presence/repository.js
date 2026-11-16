@@ -11,6 +11,7 @@ import {
   PRESENCE_CONN_COMPANION_KEY_PREFIX,
   PRESENCE_LEASE_TTL_SECONDS,
   PRESENCE_COMPANION_SAFETY_BUFFER_SECONDS,
+  PRESENCE_MAX_SNAPSHOT_USERS,
 } from './constants.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -203,7 +204,33 @@ export const presenceRepository = {
   /**
    * Query: retrieves active users expiring up to maxScore (or all).
    */
-  async getActiveUsers({ client = redis, maxScore = '+inf', limit = 100 } = {}) {
-    return await client.zrangebyscore(PRESENCE_ACTIVE_USERS_KEY, '-inf', maxScore, 'LIMIT', 0, limit);
+  async getActiveUsers({ client = redis, minScore = '-inf', maxScore = '+inf', offset = 0, limit = 100 } = {}) {
+    return await client.zrangebyscore(PRESENCE_ACTIVE_USERS_KEY, minScore, maxScore, 'LIMIT', offset, limit);
+  },
+
+  /**
+   * Retrieves online user snapshot from active_users index.
+   * Reads unexpired users (score > nowMs) up to limit + 1.
+   *
+   * @param {Object} [options={}]
+   * @param {import('ioredis').Redis} [options.client=redis]
+   * @param {number} [options.limit=PRESENCE_MAX_SNAPSHOT_USERS]
+   * @returns {Promise<{users: string[], isTruncated: boolean}>}
+   */
+  async getOnlineSnapshot({ client = redis, limit = PRESENCE_MAX_SNAPSHOT_USERS } = {}) {
+    const timeRes = await client.time();
+    const nowMs = Number(timeRes[0]) * 1000 + Math.floor(Number(timeRes[1]) / 1000);
+    const rawUsers = await client.zrangebyscore(
+      PRESENCE_ACTIVE_USERS_KEY,
+      `(${nowMs}`,
+      '+inf',
+      'LIMIT',
+      0,
+      limit + 1
+    );
+
+    const isTruncated = rawUsers.length > limit;
+    const users = isTruncated ? rawUsers.slice(0, limit) : rawUsers;
+    return { users, isTruncated };
   },
 };

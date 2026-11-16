@@ -23,10 +23,16 @@ import {
   formatPubSubReadMessages,
   formatWsDeliveredMessages,
   formatWsReadMessages,
+  presencePubSubPayloadSchema,
+  formatPubSubPresenceOnline,
+  formatPubSubPresenceOffline,
+  formatWsOnline,
+  formatWsOffline,
 } from './validator.js';
 
 export const CHANNEL_MESSAGES = 'relay:pubsub:messages';
 export const CHANNEL_MEMBERSHIP = 'relay:pubsub:membership';
+export const CHANNEL_PRESENCE = 'relay:pubsub:presence';
 
 /**
  * Factory creating an isolated Pub/Sub manager for a backend instance.
@@ -218,12 +224,56 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
     }
   }
 
+  function handleIncomingPresence(messageStr) {
+    let parsed;
+    try {
+      parsed = JSON.parse(messageStr);
+    } catch (err) {
+      logger.warn({ err: err.message }, 'Malformed JSON received on presence channel; dropping');
+      return;
+    }
+
+    const envResult = pubSubEnvelopeSchema.safeParse(parsed);
+    if (!envResult.success) {
+      logger.warn({ issues: envResult.error.issues }, 'Invalid Pub/Sub envelope received on presence channel; dropping');
+      return;
+    }
+
+    const envelope = envResult.data;
+    const payloadResult = presencePubSubPayloadSchema.safeParse(envelope.payload);
+    if (!payloadResult.success) {
+      logger.warn({ issues: payloadResult.error.issues }, 'Invalid presence payload received; dropping');
+      return;
+    }
+
+    const { userId } = payloadResult.data;
+    const allSockets = connectionManager.getAllConnections();
+
+    if (envelope.event === 'presence.online') {
+      const frame = formatWsOnline({ userId });
+      for (const ws of allSockets) {
+        sendWsSafe(ws, frame);
+      }
+      logger.debug({ userId, recipientCount: allSockets.length }, 'Broadcast presence.online to local connections');
+    } else if (envelope.event === 'presence.offline') {
+      const frame = formatWsOffline({ userId });
+      for (const ws of allSockets) {
+        sendWsSafe(ws, frame);
+      }
+      logger.debug({ userId, recipientCount: allSockets.length }, 'Broadcast presence.offline to local connections');
+    } else {
+      logger.warn({ event: envelope.event }, 'Unsupported Pub/Sub event type on presence channel; ignoring');
+    }
+  }
+
   // Stable named handler references
   const onMessageHandler = (channel, messageStr) => {
     if (channel === CHANNEL_MESSAGES) {
       handleIncomingMessage(messageStr);
     } else if (channel === CHANNEL_MEMBERSHIP) {
       handleIncomingMembership(messageStr);
+    } else if (channel === CHANNEL_PRESENCE) {
+      handleIncomingPresence(messageStr);
     }
   };
 
@@ -350,23 +400,25 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
       activeSubscriptions.clear();
 
       try {
-        await subscriber.subscribe(CHANNEL_MESSAGES, CHANNEL_MEMBERSHIP);
+        await subscriber.subscribe(CHANNEL_MESSAGES, CHANNEL_MEMBERSHIP, CHANNEL_PRESENCE);
 
-        // Record both requested channels only after the promise successfully resolves
+        // Record all requested channels only after the promise successfully resolves
         activeSubscriptions.add(CHANNEL_MESSAGES);
         activeSubscriptions.add(CHANNEL_MEMBERSHIP);
+        activeSubscriptions.add(CHANNEL_PRESENCE);
 
-        // Verify that both channels are present
+        // Verify that all channels are present
         const hasMessages = activeSubscriptions.has(CHANNEL_MESSAGES);
         const hasMembership = activeSubscriptions.has(CHANNEL_MEMBERSHIP);
-        const bothActive = hasMessages && hasMembership;
+        const hasPresence = activeSubscriptions.has(CHANNEL_PRESENCE);
+        const allActive = hasMessages && hasMembership && hasPresence;
 
         // Verify connectionGeneration still matches and subscriber.status is ready
-        if (!bothActive || gen !== connectionGeneration || subscriber.status !== 'ready') {
+        if (!allActive || gen !== connectionGeneration || subscriber.status !== 'ready') {
           membershipCache.setBypassed(true);
           activeSubscriptions.clear();
           const err = new Error(
-            `Subscription confirmation incomplete: messages=${hasMessages}, membership=${hasMembership}, status=${subscriber.status}`
+            `Subscription confirmation incomplete: messages=${hasMessages}, membership=${hasMembership}, presence=${hasPresence}, status=${subscriber.status}`
           );
           if (isInitial) throw err;
           logger.warn({ err: err.message }, 'Subscription verification incomplete; keeping cache bypassed');
@@ -378,7 +430,7 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
 
         logger.info(
           { connectionGeneration: gen },
-          'Both Redis subscriptions confirmed via subscribe command, cache cleared, bypass disabled'
+          'All three Redis subscriptions confirmed via subscribe command, cache cleared, bypass disabled'
         );
       } catch (err) {
         membershipCache.setBypassed(true);
@@ -410,7 +462,12 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
         throw new Error('Cannot start Pub/Sub: manager is closing or closed');
       }
 
-      if (isStarted && activeSubscriptions.has(CHANNEL_MESSAGES) && activeSubscriptions.has(CHANNEL_MEMBERSHIP)) {
+      if (
+        isStarted &&
+        activeSubscriptions.has(CHANNEL_MESSAGES) &&
+        activeSubscriptions.has(CHANNEL_MEMBERSHIP) &&
+        activeSubscriptions.has(CHANNEL_PRESENCE)
+      ) {
         return;
       }
 
@@ -434,8 +491,15 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
 
           const hasMessages = activeSubscriptions.has(CHANNEL_MESSAGES);
           const hasMembership = activeSubscriptions.has(CHANNEL_MEMBERSHIP);
+          const hasPresence = activeSubscriptions.has(CHANNEL_PRESENCE);
 
-          if (!hasMessages || !hasMembership || startGen !== connectionGeneration || subscriber.status !== 'ready') {
+          if (
+            !hasMessages ||
+            !hasMembership ||
+            !hasPresence ||
+            startGen !== connectionGeneration ||
+            subscriber.status !== 'ready'
+          ) {
             throw new Error(
               `pubsub.start() failed: subscriptions not active on connection generation ${startGen} (status=${subscriber.status})`
             );
@@ -630,6 +694,52 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
     },
 
     /**
+     * Publishes a presence.online transition event to Redis Pub/Sub.
+     *
+     * @param {Object} params
+     * @param {string} params.userId - Online user UUID
+     * @returns {Promise<void>}
+     */
+    async publishPresenceOnline({ userId }) {
+      try {
+        const payloadStr = formatPubSubPresenceOnline({ userId });
+
+        if (publisher.status !== 'ready' && publisher.status !== 'connecting') {
+          await publisher.connect().catch(() => {});
+        }
+
+        await publisher.publish(CHANNEL_PRESENCE, payloadStr);
+        logger.debug({ userId }, 'Published presence.online to Redis Pub/Sub');
+      } catch (err) {
+        logger.warn({ err: err.message, userId }, 'Failed to publish presence.online to Redis Pub/Sub');
+        throw err;
+      }
+    },
+
+    /**
+     * Publishes a presence.offline transition event to Redis Pub/Sub.
+     *
+     * @param {Object} params
+     * @param {string} params.userId - Offline user UUID
+     * @returns {Promise<void>}
+     */
+    async publishPresenceOffline({ userId }) {
+      try {
+        const payloadStr = formatPubSubPresenceOffline({ userId });
+
+        if (publisher.status !== 'ready' && publisher.status !== 'connecting') {
+          await publisher.connect().catch(() => {});
+        }
+
+        await publisher.publish(CHANNEL_PRESENCE, payloadStr);
+        logger.debug({ userId }, 'Published presence.offline to Redis Pub/Sub');
+      } catch (err) {
+        logger.warn({ err: err.message, userId }, 'Failed to publish presence.offline to Redis Pub/Sub');
+        throw err;
+      }
+    },
+
+    /**
      * Cleanly unsubscribes, removes listeners, and closes the subscriber connection.
      * Coordinates with in-flight startPromise and permanently enforces cache bypass.
      *
@@ -666,7 +776,7 @@ export function createPubSub({ publisher, subscriber, connectionManager, members
         // Unsubscribe and disconnect subscriber
         try {
           if (subscriber.status !== 'end') {
-            await subscriber.unsubscribe(CHANNEL_MESSAGES, CHANNEL_MEMBERSHIP).catch(() => {});
+            await subscriber.unsubscribe(CHANNEL_MESSAGES, CHANNEL_MEMBERSHIP, CHANNEL_PRESENCE).catch(() => {});
             if (subscriber.status !== 'end') {
               await subscriber.quit().catch(() => {});
               if (subscriber.status !== 'end') {
