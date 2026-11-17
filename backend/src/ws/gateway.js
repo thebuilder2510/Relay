@@ -76,6 +76,7 @@ export function createWebSocketGateway({
   membershipCache,
   groupsService,
   presenceService: ps = defaultPresenceService,
+  messagesService: ms = messagesService,
 }) {
   if (!pubsub) {
     throw new Error('createWebSocketGateway requires an explicit pubsub instance');
@@ -107,6 +108,51 @@ export function createWebSocketGateway({
   if (isPrimary) {
     wss = localWss;
   }
+
+  // In-flight reconciliation map coalescing concurrent reconnects for the same user on this gateway
+  const activeReconciliations = new Map(); // userId -> Promise<void>
+
+  function triggerReconnectReconciliation(userId) {
+    if (activeReconciliations.has(userId)) {
+      return activeReconciliations.get(userId);
+    }
+
+    const promise = (async () => {
+      try {
+        await ms.reconcilePendingDeliveries({
+          receiverId: userId,
+          onBatchCommitted: async (groupedBySender) => {
+            for (const [senderId, messageIds] of groupedBySender.entries()) {
+              try {
+                await pubsub.publishDeliveredMessages({
+                  recipientUserId: senderId,
+                  messageIds,
+                });
+              } catch (pubErr) {
+                logger.warn(
+                  { err: pubErr.message, senderId, count: messageIds.length },
+                  'Failed to publish delivered_messages for sender during reconnect reconciliation'
+                );
+              }
+            }
+          },
+        });
+      } catch (reconErr) {
+        logger.warn(
+          { err: reconErr.message, userId },
+          'Reconnect delivery reconciliation failed'
+        );
+      } finally {
+        activeReconciliations.delete(userId);
+      }
+    })();
+
+    activeReconciliations.set(userId, promise);
+    return promise;
+  }
+
+  localWss.triggerReconnectReconciliation = triggerReconnectReconciliation;
+  localWss.activeReconciliations = activeReconciliations;
 
   const upgradeHandler = async (req, socket, head) => {
     // 1. Enforce handshake timeout: destroy raw socket if handshake hangs
@@ -456,6 +502,9 @@ export function createWebSocketGateway({
           logger.warn({ err: snapErr.message, userId: ws.userId }, 'Failed to fetch or send online snapshot');
         }
 
+        // 3. Reconnect delivery reconciliation for pending direct messages
+        triggerReconnectReconciliation(ws.userId);
+
         return res;
       } catch (err) {
         logger.warn({ err: err.message, connectionId: ws.id, userId: ws.userId }, 'Failed to create presence lease');
@@ -687,6 +736,25 @@ export function createWebSocketGateway({
               logger.error(
                 { err: pubErr.message, messageId: message.id, recipientUserId: to },
                 'Failed to publish message_created to Pub/Sub'
+              );
+            }
+
+            // Independently perform recipient presence check and delivery transition
+            try {
+              const isOnline = await ps.isUserOnline(to);
+              if (isOnline) {
+                const deliveryRes = await ms.markDeliveredAtSend({ messageId: message.id });
+                if (deliveryRes.transitioned) {
+                  await pubsub.publishDeliveredMessages({
+                    recipientUserId: ws.userId,
+                    messageIds: [message.id],
+                  });
+                }
+              }
+            } catch (deliveryErr) {
+              logger.warn(
+                { err: deliveryErr.message, messageId: message.id, recipientUserId: to },
+                'Failed to check presence or transition send-time delivery'
               );
             }
           }

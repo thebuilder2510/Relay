@@ -1,4 +1,20 @@
+import crypto from 'node:crypto';
 import { pool } from '../../config/db.js';
+
+/**
+ * Generates a deterministic 64-bit signed integer lock key for a recipient UUID.
+ * Used for transaction-scoped PostgreSQL advisory locks during delivery reconciliation.
+ *
+ * @param {string} recipientId - Recipient user UUID
+ * @returns {string} Stringified 64-bit signed integer for PostgreSQL bigint binding
+ */
+export function getRecipientLockKey(recipientId) {
+  const hash = crypto.createHash('sha256')
+    .update(`relay:reconcile:${recipientId}`)
+    .digest();
+
+  return hash.readBigInt64BE(0).toString();
+}
 
 export const messagesRepository = {
   /**
@@ -155,6 +171,75 @@ export const messagesRepository = {
       SELECT id, sender_id, was_undelivered FROM updated;
     `;
     const { rows } = await client.query(query, [messageIds, senderId, receiverId]);
+    return rows;
+  },
+
+  /**
+   * Conditionally marks a direct message as delivered at send time if delivered_at IS NULL.
+   * Atomic single-statement update returning id and sender_id if newly transitioned.
+   *
+   * @param {Object|import('pg').PoolClient} executorOrParams
+   * @param {Object} [maybeParams]
+   * @returns {Promise<{ id: string, sender_id: string } | null>}
+   */
+  async markDirectMessageDeliveredAtSend(executorOrParams, maybeParams) {
+    const isClient = executorOrParams && typeof executorOrParams.query === 'function';
+    const client = isClient ? executorOrParams : (executorOrParams?.client || pool);
+    const params = isClient ? maybeParams : executorOrParams;
+    const { messageId } = params;
+
+    const query = `
+      UPDATE messages
+      SET delivered_at = now()
+      WHERE id = $1
+        AND delivered_at IS NULL
+      RETURNING id, sender_id;
+    `;
+    const { rows } = await client.query(query, [messageId]);
+    return rows[0] || null;
+  },
+
+  /**
+   * Atomically acquires a PostgreSQL transaction-scoped advisory lock for the recipient
+   * and transitions up to limit undelivered direct messages to delivered using FOR UPDATE.
+   *
+   * @param {import('pg').PoolClient|Object} clientOrParams
+   * @param {Object} [maybeParams]
+   * @returns {Promise<Array<{ id: string, sender_id: string }>>}
+   */
+  async markPendingDirectMessagesDeliveredForReceiver(clientOrParams, maybeParams) {
+    const isClient = clientOrParams && typeof clientOrParams.query === 'function';
+    const client = isClient ? clientOrParams : clientOrParams?.client;
+    const params = isClient ? maybeParams : clientOrParams;
+
+    if (!client || typeof client.query !== 'function') {
+      throw new Error('markPendingDirectMessagesDeliveredForReceiver requires an active transaction client');
+    }
+
+    const { receiverId, limit = 500 } = params;
+    const lockKey = getRecipientLockKey(receiverId);
+    await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
+
+    const query = `
+      WITH eligible AS (
+        SELECT id, sender_id
+        FROM messages
+        WHERE receiver_id = $1
+          AND delivered_at IS NULL
+        ORDER BY created_at ASC
+        LIMIT $2
+        FOR UPDATE
+      ),
+      updated AS (
+        UPDATE messages AS m
+        SET delivered_at = now()
+        FROM eligible AS e
+        WHERE m.id = e.id
+        RETURNING m.id, m.sender_id
+      )
+      SELECT id, sender_id FROM updated;
+    `;
+    const { rows } = await client.query(query, [receiverId, limit]);
     return rows;
   },
 };

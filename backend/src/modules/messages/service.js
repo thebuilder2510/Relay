@@ -5,6 +5,7 @@ import { decodeCursor, encodeCursor } from '../../core/utils/pagination.js';
 import { AppError } from '../../core/errors/appError.js';
 import { ERROR_CODES } from '../../core/errors/errorCodes.js';
 import { pool } from '../../config/db.js';
+import { logger } from '../../core/utils/logger.js';
 import { READ_IDS_MAX } from './constants.js';
 
 export const messagesService = {
@@ -195,5 +196,108 @@ export const messagesService = {
     } finally {
       client.release();
     }
+  },
+
+  /**
+   * Conditionally marks a direct message as delivered at send time if delivered_at is NULL.
+   *
+   * @param {Object} params
+   * @param {string} params.messageId - Message UUID
+   * @returns {Promise<{ transitioned: boolean, message: { id: string, senderId: string } | null }>}
+   */
+  async markDeliveredAtSend({ messageId }) {
+    if (!messageId || typeof messageId !== 'string') {
+      throw new AppError(
+        400,
+        ERROR_CODES.VALIDATION_ERROR,
+        'Valid messageId is required'
+      );
+    }
+
+    const row = await messagesRepository.markDirectMessageDeliveredAtSend({ messageId });
+    if (!row) {
+      return { transitioned: false, message: null };
+    }
+
+    return {
+      transitioned: true,
+      message: {
+        id: row.id,
+        senderId: row.sender_id,
+      },
+    };
+  },
+
+  /**
+   * Exhaustively reconciles pending direct messages for a reconnecting recipient in bounded batches.
+   * Uses transaction-scoped PostgreSQL advisory locks to serialize per recipient across instances.
+   *
+   * @param {Object} params
+   * @param {string} params.receiverId - Recipient user UUID
+   * @param {Function} [params.onBatchCommitted] - Async callback invoked with Map<senderId, Array<messageId>> after each committed batch
+   * @param {number} [params.batchLimit=500] - Batch size limit per transaction
+   * @returns {Promise<{ totalReconciled: number, batchesProcessed: number }>}
+   */
+  async reconcilePendingDeliveries({ receiverId, onBatchCommitted, batchLimit = 500 }) {
+    if (!receiverId || typeof receiverId !== 'string') {
+      throw new AppError(
+        400,
+        ERROR_CODES.VALIDATION_ERROR,
+        'Valid receiverId is required'
+      );
+    }
+
+    let totalReconciled = 0;
+    let batchesProcessed = 0;
+
+    while (true) {
+      const client = await pool.connect();
+      let rows;
+      try {
+        await client.query('BEGIN');
+        rows = await messagesRepository.markPendingDirectMessagesDeliveredForReceiver(client, {
+          receiverId,
+          limit: batchLimit,
+        });
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      batchesProcessed++;
+      totalReconciled += rows.length;
+
+      if (rows.length > 0) {
+        const grouped = new Map();
+        for (const row of rows) {
+          if (!grouped.has(row.sender_id)) {
+            grouped.set(row.sender_id, []);
+          }
+          grouped.get(row.sender_id).push(row.id);
+        }
+
+        if (typeof onBatchCommitted === 'function') {
+          try {
+            await onBatchCommitted(grouped);
+          } catch (callbackErr) {
+            logger.warn(
+              { err: callbackErr.message, receiverId, batchIndex: batchesProcessed },
+              'onBatchCommitted handler threw during reconnect reconciliation'
+            );
+          }
+        }
+      }
+
+      if (rows.length < batchLimit) {
+        break;
+      }
+
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    return { totalReconciled, batchesProcessed };
   },
 };

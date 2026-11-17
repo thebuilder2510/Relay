@@ -1370,6 +1370,11 @@ async function runSmokeTests() {
     const msgId1 = crypto.randomUUID();
     const reqId1 = crypto.randomUUID();
     const notifPromise1 = waitForWsMessage(wsDirectB, (m) => m.type === 'receive_message' && m.payload?.id === msgId1);
+    const deliveredPromise1 = waitForWsMessage(
+      wsDirectA,
+      (m) => m.type === 'delivered_messages' && m.payload?.messageIds?.includes(msgId1),
+      4000
+    );
 
     const ack1 = await sendWsRpc(wsDirectA, {
       type: 'send_message',
@@ -1395,12 +1400,14 @@ async function runSmokeTests() {
     assert(notif1.payload?.content === 'Hello Bob! This is Alice.', 'Notification content matches sent text');
     assert(typeof notif1.payload?.createdAt === 'string', 'Notification createdAt is valid ISO string');
 
+    await deliveredPromise1;
+
     const { rows: dbRows1 } = await pool.query('SELECT * FROM messages WHERE id = $1', [msgId1]);
     assert(dbRows1.length === 1, 'Exactly one message row persisted in PostgreSQL');
     assert(dbRows1[0].sender_id === userDirectA.id, 'Persisted sender_id matches sender');
     assert(dbRows1[0].receiver_id === userDirectB.id, 'Persisted receiver_id matches recipient');
     assert(dbRows1[0].content === 'Hello Bob! This is Alice.', 'Persisted content matches original');
-    assert(dbRows1[0].delivered_at === null, 'delivered_at remains null');
+    assert(dbRows1[0].delivered_at !== null, 'delivered_at is set for online recipient');
     assert(dbRows1[0].read_at === null, 'read_at remains null');
 
     // Positive 2: Multiple Recipient Sockets
@@ -6293,6 +6300,349 @@ async function runSmokeTests() {
     await new Promise((r) => setTimeout(r, 50));
     await pool.query("DELETE FROM users WHERE number LIKE '+1999916%'");
     console.log('[smoke] Cleaned up Section 19 test users, keys, and sockets');
+
+    // =========================================================================
+    // SECTION 20: TASK-017 PRESENCE-BASED DIRECT MESSAGE DELIVERY RECONCILIATION
+    // =========================================================================
+    console.log('\n=== Section 20: TASK-017 Delivery Reconciliation Verification ===');
+
+    await pool.query(
+      `DELETE FROM messages
+       WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999917%')
+          OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999917%')`
+    );
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999917%'");
+
+    const pwHash17 = await hashPassword('DeliveryReconcilePass123!');
+    const { rows: [user17Alice] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Alice 17', '+19999170001', $1)
+       RETURNING id, name, number;`,
+      [pwHash17]
+    );
+    const { rows: [user17Bob] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Bob 17', '+19999170002', $1)
+       RETURNING id, name, number;`,
+      [pwHash17]
+    );
+    const { rows: [user17Charlie] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Charlie 17', '+19999170003', $1)
+       RETURNING id, name, number;`,
+      [pwHash17]
+    );
+    const token17Alice = signToken(user17Alice.id);
+    const token17Bob = signToken(user17Bob.id);
+    const token17Charlie = signToken(user17Charlie.id);
+
+    // Connect Bob's WebSocket (Bob is online with active presence lease in Redis)
+    const ws17Bob = await connectWs({ token: token17Bob });
+    // Connect Alice's WebSocket
+    const ws17Alice = await connectWs({ token: token17Alice });
+
+    // -------------------------------------------------------------------------
+    // Check 1: Online Send-Time Delivery State
+    // Check 3: Online Send Delivers Notification Frame
+    // -------------------------------------------------------------------------
+    const msgId17A = crypto.randomUUID();
+    const reqId17A = crypto.randomUUID();
+
+    const deliveredPromise17A = waitForWsMessage(
+      ws17Alice,
+      (m) => m.type === 'delivered_messages' && Array.isArray(m.payload?.messageIds) && m.payload.messageIds.includes(msgId17A),
+      4000
+    );
+
+    ws17Alice.send(
+      JSON.stringify({
+        type: 'send_message',
+        requestId: reqId17A,
+        payload: {
+          id: msgId17A,
+          to: user17Bob.id,
+          content: 'Hello Bob online',
+        },
+      })
+    );
+
+    const ack17A = await waitForWsMessage(
+      ws17Alice,
+      (m) => m.type === 'ack' && m.requestId === reqId17A,
+      4000
+    );
+    assert(ack17A.payload?.status === 'accepted', 'Check 1: Sender receives accepted ACK for direct message');
+
+    const deliveredFrame17A = await deliveredPromise17A;
+    assert(deliveredFrame17A !== null, 'Check 3: Sender receives delivered_messages notification for online recipient');
+    assert(deliveredFrame17A.payload.messageIds.includes(msgId17A), 'Check 3: delivered_messages payload includes messageId');
+
+    const { rows: [row17A] } = await pool.query('SELECT id, delivered_at FROM messages WHERE id = $1', [msgId17A]);
+    assert(row17A && row17A.delivered_at !== null, 'Check 1: PostgreSQL row has delivered_at IS NOT NULL for online send');
+
+    // -------------------------------------------------------------------------
+    // Check 2: Offline Send Leaves Delivery State Null
+    // Check 4: Offline Send Suppresses Notification Frame
+    // -------------------------------------------------------------------------
+    // Charlie has zero active connections / presence leases
+    const msgId17B = crypto.randomUUID();
+    const reqId17B = crypto.randomUUID();
+
+    let deliveredReceivedForOffline = false;
+    const offlineDeliveryHandler = (data) => {
+      try {
+        const parsed = JSON.parse(data.toString());
+        if (parsed.type === 'delivered_messages' && parsed.payload?.messageIds?.includes(msgId17B)) {
+          deliveredReceivedForOffline = true;
+        }
+      } catch {}
+    };
+    ws17Alice.on('message', offlineDeliveryHandler);
+
+    ws17Alice.send(
+      JSON.stringify({
+        type: 'send_message',
+        requestId: reqId17B,
+        payload: {
+          id: msgId17B,
+          to: user17Charlie.id,
+          content: 'Hello Charlie offline',
+        },
+      })
+    );
+
+    const ack17B = await waitForWsMessage(
+      ws17Alice,
+      (m) => m.type === 'ack' && m.requestId === reqId17B,
+      4000
+    );
+    assert(ack17B.payload?.status === 'accepted', 'Check 2: Sender receives accepted ACK for offline send');
+
+    // Wait 150ms to ensure no delivery notification is mistakenly published
+    await new Promise((r) => setTimeout(r, 150));
+    ws17Alice.removeListener('message', offlineDeliveryHandler);
+
+    assert(deliveredReceivedForOffline === false, 'Check 4: Offline send suppresses delivered_messages notification');
+
+    const { rows: [row17B] } = await pool.query('SELECT id, delivered_at FROM messages WHERE id = $1', [msgId17B]);
+    assert(row17B && row17B.delivered_at === null, 'Check 2: PostgreSQL row has delivered_at IS NULL for offline send');
+
+    // -------------------------------------------------------------------------
+    // Check 5: Reconnect Delivery Reconciliation
+    // -------------------------------------------------------------------------
+    // Connect Charlie; reconnect reconciliation should detect msgId17B and update it
+    const deliveredPromiseCharlie = waitForWsMessage(
+      ws17Alice,
+      (m) => m.type === 'delivered_messages' && m.payload?.messageIds?.includes(msgId17B),
+      4000
+    );
+
+    const ws17Charlie = await connectWs({ token: token17Charlie });
+    const reconDeliveredFrame = await deliveredPromiseCharlie;
+
+    assert(reconDeliveredFrame !== null, 'Check 5: Sender receives delivered_messages notification upon recipient reconnect');
+    assert(reconDeliveredFrame.payload.messageIds.includes(msgId17B), 'Check 5: Reconnect delivered frame includes pending message ID');
+
+    const { rows: [row17BRecon] } = await pool.query('SELECT id, delivered_at FROM messages WHERE id = $1', [msgId17B]);
+    assert(row17BRecon && row17BRecon.delivered_at !== null, 'Check 5: Pending message transitioned to delivered_at IS NOT NULL on reconnect');
+
+    // -------------------------------------------------------------------------
+    // Check 6: Reconnect Notification Fanout Grouped by Sender
+    // Check 7: Reconnect Does Not Replay Message Bodies
+    // -------------------------------------------------------------------------
+    const { rows: [user17Dave] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Dave 17', '+19999170004', $1)
+       RETURNING id, name, number;`,
+      [pwHash17]
+    );
+    const token17Dave = signToken(user17Dave.id);
+
+    // Ingest offline messages for Dave: 2 from Alice, 1 from Bob
+    const msgDaveA1 = crypto.randomUUID();
+    const msgDaveA2 = crypto.randomUUID();
+    const msgDaveB1 = crypto.randomUUID();
+
+    await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at)
+       VALUES
+         ($1, $2, $3, 'From Alice 1', NULL),
+         ($4, $2, $3, 'From Alice 2', NULL),
+         ($5, $6, $3, 'From Bob 1', NULL);`,
+      [msgDaveA1, user17Alice.id, user17Dave.id, msgDaveA2, msgDaveB1, user17Bob.id]
+    );
+
+    // Set up listeners on Alice and Bob's sockets
+    const aliceDavePromise = waitForWsMessage(
+      ws17Alice,
+      (m) => m.type === 'delivered_messages' && m.payload?.messageIds?.includes(msgDaveA1) && m.payload?.messageIds?.includes(msgDaveA2),
+      4000
+    );
+    const bobDavePromise = waitForWsMessage(
+      ws17Bob,
+      (m) => m.type === 'delivered_messages' && m.payload?.messageIds?.includes(msgDaveB1),
+      4000
+    );
+
+    // Connect Dave and monitor Dave's incoming frames for 200ms
+    const daveFrames = [];
+    const daveWsHandler = (data) => {
+      try {
+        daveFrames.push(JSON.parse(data.toString()));
+      } catch {}
+    };
+
+    const ws17Dave = await connectWs({ token: token17Dave });
+    ws17Dave.on('message', daveWsHandler);
+
+    const [aliceDaveFrame, bobDaveFrame] = await Promise.all([aliceDavePromise, bobDavePromise]);
+
+    assert(aliceDaveFrame !== null, 'Check 6: Sender Alice receives grouped delivered_messages for Alice messages');
+    assert(!aliceDaveFrame.payload.messageIds.includes(msgDaveB1), 'Check 6: Alice notification does not include Bob message');
+    assert(bobDaveFrame !== null, 'Check 6: Sender Bob receives grouped delivered_messages for Bob messages');
+    assert(!bobDaveFrame.payload.messageIds.includes(msgDaveA1), 'Check 6: Bob notification does not include Alice message');
+
+    await new Promise((r) => setTimeout(r, 200));
+    ws17Dave.removeListener('message', daveWsHandler);
+
+    // Check 7: Dave receives online_users snapshot, but zero receive_message frames
+    const snapshotReceivedByDave = daveFrames.some((f) => f.type === 'online_users');
+    const messageBodiesReplayed = daveFrames.filter((f) => f.type === 'receive_message');
+
+    assert(snapshotReceivedByDave === true, 'Check 7: Reconnecting recipient receives initial online_users snapshot');
+    assert(messageBodiesReplayed.length === 0, 'Check 7: Reconnect does not replay message bodies over WebSocket');
+
+    // -------------------------------------------------------------------------
+    // Check 8: Bounded Batch Processing Loop
+    // -------------------------------------------------------------------------
+    const { rows: [user17Eve] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Eve 17', '+19999170005', $1)
+       RETURNING id, name, number;`,
+      [pwHash17]
+    );
+
+    // Ingest 505 messages for Eve (exceeding 500 batch limit)
+    const totalBatchSeed = 505;
+    const eveMsgIds = [];
+    const insertValues = [];
+    const insertParams = [];
+    let pIdx = 1;
+    for (let i = 0; i < totalBatchSeed; i++) {
+      const mid = crypto.randomUUID();
+      eveMsgIds.push(mid);
+      insertValues.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, NULL)`);
+      insertParams.push(mid, user17Alice.id, user17Eve.id, `Batch content ${i}`);
+      pIdx += 4;
+    }
+    await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at)
+       VALUES ${insertValues.join(', ')};`,
+      insertParams
+    );
+
+    const batchRes = await messagesService.reconcilePendingDeliveries({
+      receiverId: user17Eve.id,
+      batchLimit: 500,
+    });
+
+    assert(batchRes.batchesProcessed === 2, 'Check 8: Reconciliation iterated across multiple batches for >500 messages');
+    assert(batchRes.totalReconciled === 505, 'Check 8: All 505 seeded messages were reconciled');
+
+    const { rows: [undeliveredEve] } = await pool.query(
+      'SELECT count(*)::int AS count FROM messages WHERE receiver_id = $1 AND delivered_at IS NULL',
+      [user17Eve.id]
+    );
+    assert(undeliveredEve.count === 0, 'Check 8: Zero undelivered messages remain for recipient');
+
+    // -------------------------------------------------------------------------
+    // Check 9: Send-Time vs. Reconnect Race Settlement
+    // -------------------------------------------------------------------------
+    const { rows: [user17Frank] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Frank 17', '+19999170006', $1)
+       RETURNING id, name, number;`,
+      [pwHash17]
+    );
+    const msgIdRace = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at)
+       VALUES ($1, $2, $3, 'Race message content', NULL);`,
+      [msgIdRace, user17Alice.id, user17Frank.id]
+    );
+
+    // Concurrently invoke send-time update and reconnect reconciliation
+    const [sendTimeRaceRes, reconRaceRes] = await Promise.all([
+      messagesService.markDeliveredAtSend({ messageId: msgIdRace }),
+      messagesService.reconcilePendingDeliveries({ receiverId: user17Frank.id }),
+    ]);
+
+    const winningTransitions = (sendTimeRaceRes.transitioned ? 1 : 0) + reconRaceRes.totalReconciled;
+    assert(winningTransitions === 1, 'Check 9: Exactly one operation transitions delivered_at during concurrent race');
+
+    const { rows: [raceMsgRow] } = await pool.query(
+      'SELECT id, delivered_at FROM messages WHERE id = $1',
+      [msgIdRace]
+    );
+    assert(raceMsgRow && raceMsgRow.delivered_at !== null, 'Check 9: Race message row is successfully delivered');
+
+    // -------------------------------------------------------------------------
+    // Check 10: Post-Commit Pub/Sub Failure Resilience & HTTP History Recovery
+    // -------------------------------------------------------------------------
+    const { rows: [user17Grace] } = await pool.query(
+      `INSERT INTO users (name, number, password_hash)
+       VALUES ('Grace 17', '+19999170007', $1)
+       RETURNING id, name, number;`,
+      [pwHash17]
+    );
+    const msgIdGrace = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO messages (id, sender_id, receiver_id, content, delivered_at)
+       VALUES ($1, $2, $3, 'Grace test message', NULL);`,
+      [msgIdGrace, user17Alice.id, user17Grace.id]
+    );
+
+    // Reconcile with an onBatchCommitted handler that simulates a Redis failure
+    let simulatedPubSubFailed = false;
+    await messagesService.reconcilePendingDeliveries({
+      receiverId: user17Grace.id,
+      onBatchCommitted: async () => {
+        simulatedPubSubFailed = true;
+        throw new Error('Simulated Redis Pub/Sub network drop after commit');
+      },
+    });
+
+    assert(simulatedPubSubFailed === true, 'Check 10: Simulated Pub/Sub failure executed after commit');
+
+    // Verify row remains committed in database
+    const { rows: [graceMsgRow] } = await pool.query(
+      'SELECT id, delivered_at FROM messages WHERE id = $1',
+      [msgIdGrace]
+    );
+    assert(graceMsgRow && graceMsgRow.delivered_at !== null, 'Check 10: Database delivered_at remains committed despite Pub/Sub failure');
+
+    // Verify HTTP message history exposes the authoritative deliveredAt timestamp
+    const historyRes = await messagesService.getDirectHistory({
+      currentUserId: user17Alice.id,
+      targetUserId: user17Grace.id,
+      limit: 10,
+    });
+    const graceHistoryMsg = historyRes.messages.find((m) => m.id === msgIdGrace);
+    assert(graceHistoryMsg && graceHistoryMsg.deliveredAt !== null, 'Check 10: HTTP message history exposes non-null deliveredAt for client recovery');
+
+    // Clean up Section 20 sockets and test records
+    ws17Bob.close();
+    ws17Alice.close();
+    ws17Charlie.close();
+    ws17Dave.close();
+    await new Promise((r) => setTimeout(r, 50));
+    await pool.query(
+      `DELETE FROM messages
+       WHERE sender_id IN (SELECT id FROM users WHERE number LIKE '+1999917%')
+          OR receiver_id IN (SELECT id FROM users WHERE number LIKE '+1999917%')`
+    );
+    await pool.query("DELETE FROM users WHERE number LIKE '+1999917%'");
+    console.log('[smoke] Cleaned up Section 20 test users, messages, and sockets');
 
     console.log('--- All Smoke Tests Passed Successfully ---');
     process.exitCode = 0;
