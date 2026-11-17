@@ -1,11 +1,29 @@
 FROM node:22-alpine
 
+# Set default development environment variables
+ENV NODE_ENV=development \
+    PORT=3000
+
 WORKDIR /app
 
-COPY package*.json ./
+# Ensure non-root node user owns /app directory
+RUN chown -R node:node /app
 
-RUN npm install --omit=dev
+# Switch to non-root node user
+USER node
 
-COPY database ./database
+# Copy package specifications with node:node ownership
+COPY --chown=node:node package*.json ./
 
-CMD ["node", "database/migrate.js"]
+# Clean installation of production dependencies
+RUN npm ci --omit=dev
+
+# Copy application source and migrations with node:node ownership
+COPY --chown=node:node src ./src
+COPY --chown=node:node database ./database
+
+# Expose HTTP/WebSocket port
+EXPOSE 3000
+
+# Default entrypoint for backend API
+CMD ["node", "src/index.js"]

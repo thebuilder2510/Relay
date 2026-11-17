@@ -1,3 +1,5 @@
+name: messageapp
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -12,7 +14,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d relay"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-relay}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -35,9 +37,12 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+    image: relay-backend:latest
     container_name: relay_migration
     restart: "no"
+    command: ["node", "database/migrate.js"]
     environment:
+      NODE_ENV: development
       DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-relay}
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
@@ -48,11 +53,38 @@ services:
       postgres:
         condition: service_healthy
 
-  backend-placeholder:
-    image: node:22-alpine
-    container_name: relay_backend_placeholder
-    restart: "no"
-    command: ["node", "-e", "console.log('Backend placeholder: Compose dependencies healthy and migration completed successfully.');"]
+  backend:
+    image: relay-backend:latest
+    container_name: relay_backend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      DATABASE_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-relay}
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: ${JWT_SECRET:-relay_jwt_secret_must_be_at_least_32_characters_long_for_v1}
+      JWT_EXPIRES_IN: 24h
+      COOKIE_SECRET: ${COOKIE_SECRET:-relay_cookie_secret_must_be_at_least_32_characters_long_for_v1}
+      TRUST_PROXY: "false"
+      CORS_ORIGIN: http://localhost:5173
+      RATE_LIMIT_ENABLED: "true"
+      RATE_LIMIT_HMAC_SECRET: ${RATE_LIMIT_HMAC_SECRET:-dev_only_rate_limit_hmac_secret_fallback_min_32_chars}
+      MEMBERSHIP_CACHE_TTL_MS: 30000
+      MEMBERSHIP_CACHE_MAX_ENTRIES: 10000
+      PRESENCE_HEARTBEAT_INTERVAL_MS: 25000
+      PRESENCE_LEASE_TTL_SECONDS: 75
+      PRESENCE_SWEEP_INTERVAL_MS: 15000
+      PRESENCE_MAX_SNAPSHOT_USERS: 10000
+      ARGON2_MEMORY_KB: 19456
+      ARGON2_TIME_COST: 2
+      ARGON2_PARALLELISM: 1
+      WS_MAX_CONNECTIONS_PER_USER: 5
+      WS_MAX_CONNECTIONS_PER_IP: 20
+      WS_HANDSHAKE_TIMEOUT_MS: 10000
+      WS_MAX_FRAME_BYTES: 65536
+      GROUP_MAX_MEMBERS: 100
     depends_on:
       postgres:
         condition: service_healthy
@@ -60,6 +92,12 @@ services:
         condition: service_healthy
       migration:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
 volumes:
   postgres_data:
