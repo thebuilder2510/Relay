@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Search, Plus, MessageSquare, Activity } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { Search, Plus, MessageSquare, Activity, LogOut, AlertCircle, RefreshCw } from 'lucide-react';
+import { useAuth } from '../hooks/useAuth';
 import Input from '../components/Input';
+import Avatar from '../components/Avatar';
 import ConversationItem from './ConversationItem';
 
 /**
@@ -64,8 +66,14 @@ const TEMPORARY_MOCK_CONVERSATIONS = [
 ];
 
 export default function Sidebar({ className = '' }) {
+  const navigate = useNavigate();
+  const { user, logout, forceLocalLogout } = useAuth();
+
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState(null);
+  const [showNetworkPrompt, setShowNetworkPrompt] = useState(false);
 
   const filteredConversations = TEMPORARY_MOCK_CONVERSATIONS.filter((item) => {
     const matchesFilter =
@@ -80,6 +88,35 @@ export default function Sidebar({ className = '' }) {
 
     return matchesFilter && matchesSearch;
   });
+
+  const handleLogout = async () => {
+    if (isLoggingOut) return; // Prevent duplicate submissions
+
+    setIsLoggingOut(true);
+    setLogoutError(null);
+    setShowNetworkPrompt(false);
+
+    try {
+      await logout();
+      navigate('/login', { replace: true });
+    } catch (err) {
+      if (err.code === 'RATE_LIMITED') {
+        setLogoutError('Sign out rate limit reached. Please wait a few minutes before trying again.');
+      } else if (err.code === 'NETWORK_ERROR' || err.code === 'TIMEOUT') {
+        setShowNetworkPrompt(true);
+        setLogoutError('Connection lost while signing out. The server session may still be active.');
+      } else {
+        setLogoutError(err.message || 'Server error while signing out. Your session remains active.');
+      }
+    } finally {
+      setIsLoggingOut(false);
+    }
+  };
+
+  const handleForceLocalLogout = () => {
+    forceLocalLogout();
+    navigate('/login', { replace: true });
+  };
 
   return (
     <aside
@@ -174,13 +211,71 @@ export default function Sidebar({ className = '' }) {
         )}
       </div>
 
-      {/* Sidebar Footer */}
-      <div className="p-3 border-t border-relay-border bg-relay-surface flex items-center justify-between shrink-0 text-xs text-relay-text-muted">
-        <span className="font-mono text-[11px]">Precision Slate UI</span>
-        <span className="flex items-center gap-1.5 text-[11px] text-relay-status-online">
-          <span className="w-1.5 h-1.5 rounded-full bg-relay-status-online" />
-          Ready
-        </span>
+      {/* Logout Error / Network Failure Prompt */}
+      {logoutError && (
+        <div className="p-3 border-t border-relay-status-error/30 bg-relay-status-error/10 text-xs text-relay-status-error shrink-0 space-y-2">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <p className="leading-tight">{logoutError}</p>
+          </div>
+          {showNetworkPrompt && (
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={handleLogout}
+                disabled={isLoggingOut}
+                className="px-2 py-1 rounded bg-relay-elevated hover:bg-[#30363D] text-[11px] font-medium text-relay-text-primary transition-colors inline-flex items-center gap-1 border border-relay-border"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Retry Sign Out
+              </button>
+              <button
+                type="button"
+                onClick={handleForceLocalLogout}
+                className="px-2 py-1 rounded bg-relay-status-error/20 hover:bg-relay-status-error/30 text-[11px] font-medium text-relay-status-error transition-colors border border-relay-status-error/40"
+              >
+                Force Local Sign Out
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Sidebar Footer: Authenticated User Info & Sign Out */}
+      <div className="p-3 border-t border-relay-border bg-relay-surface flex items-center justify-between shrink-0">
+        {user ? (
+          <div className="flex items-center gap-2.5 min-w-0 flex-1 mr-2">
+            <Avatar name={user.name} size="sm" />
+            <div className="min-w-0 flex-1">
+              <p className="text-xs font-medium text-relay-text-primary truncate leading-tight">
+                {user.name}
+              </p>
+              <p className="font-mono text-[10px] text-relay-text-secondary truncate">
+                {user.number}
+              </p>
+            </div>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1.5 text-[11px] text-relay-text-muted">
+            <span className="font-mono">Precision Slate UI</span>
+          </div>
+        )}
+
+        {user && (
+          <button
+            type="button"
+            title="Sign Out"
+            onClick={handleLogout}
+            disabled={isLoggingOut}
+            className="p-1.5 rounded-md text-relay-text-secondary hover:text-relay-status-error hover:bg-relay-status-error/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-relay-status-error disabled:opacity-50 shrink-0"
+          >
+            {isLoggingOut ? (
+              <span className="w-4 h-4 border-2 border-relay-text-secondary border-t-transparent rounded-full animate-spin inline-block" />
+            ) : (
+              <LogOut className="w-4 h-4" />
+            )}
+          </button>
+        )}
       </div>
     </aside>
   );
