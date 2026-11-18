@@ -18,3 +18,7 @@ Thumbs.db
 logs/
 *.log
 coverage/
+
+# Frontend
+frontend/dist/
+frontend/.env.local
