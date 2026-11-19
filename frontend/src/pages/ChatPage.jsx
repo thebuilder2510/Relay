@@ -9,20 +9,23 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import Avatar from '../components/Avatar';
-import StatusBadge from '../components/StatusBadge';
 import Button from '../components/Button';
+import { useDirectChats } from '../hooks/useDirectChats';
 
 export default function ChatPage({ type = 'dm' }) {
   const { userId, groupId } = useParams();
+  const { getDirectChat } = useDirectChats();
   const isGroup = type === 'group' || Boolean(groupId);
-  const identifier = groupId || userId || 'conversation';
 
-  // Format a friendly display title from the URL identifier parameter
-  const formattedTitle = identifier
-    .replace(/^user-/, '')
-    .replace(/^group-/, '')
-    .replace(/[-_]/g, ' ')
-    .replace(/\b\w/g, (char) => char.toUpperCase());
+  const contact = !isGroup && userId ? getDirectChat(userId) : null;
+
+  // Resolve display name: for DMs, resolve from local index or fallback to User (short-id); for groups, format id
+  const displayName = isGroup
+    ? (groupId || 'group')
+        .replace(/^group-/, '')
+        .replace(/[-_]/g, ' ')
+        .replace(/\b\w/g, (char) => char.toUpperCase())
+    : contact?.name || (userId ? `User (${userId.slice(0, 8)})` : 'Direct message');
 
   return (
     <div className="h-full flex flex-col bg-relay-bg select-none overflow-hidden">
@@ -39,21 +42,21 @@ export default function ChatPage({ type = 'dm' }) {
           </Link>
 
           <Avatar
-            name={formattedTitle}
+            name={displayName}
             isGroup={isGroup}
-            isOnline={!isGroup}
+            isOnline={false}
             size="md"
           />
 
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-relay-text-primary truncate">
-              {formattedTitle}
+              {displayName}
             </h2>
             <div className="flex items-center gap-2 text-xs">
               {isGroup ? (
                 <span className="text-relay-text-muted">Group conversation</span>
               ) : (
-                <StatusBadge status="online" label="Online" />
+                <span className="text-relay-text-muted">Direct message</span>
               )}
             </div>
           </div>
@@ -77,7 +80,7 @@ export default function ChatPage({ type = 'dm' }) {
             <MessageSquare className="w-5 h-5" />
           </div>
           <h3 className="text-sm font-medium text-relay-text-primary">
-            {isGroup ? `Welcome to ${formattedTitle}` : `Conversation with ${formattedTitle}`}
+            {isGroup ? `Welcome to ${displayName}` : `Conversation with ${displayName}`}
           </h3>
           <p className="text-xs text-relay-text-secondary leading-relaxed">
             This is the start of this {isGroup ? 'group chat' : 'direct conversation'}. Messaging,

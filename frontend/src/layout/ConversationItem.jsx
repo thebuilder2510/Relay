@@ -5,7 +5,7 @@ import Avatar from '../components/Avatar';
 export default function ConversationItem({
   to,
   name,
-  snippet,
+  snippet = 'Direct message',
   timestamp,
   unreadCount = 0,
   isOnline = false,
@@ -42,7 +42,7 @@ export default function ConversationItem({
         </div>
         <div className="flex items-center justify-between gap-2">
           <p className="text-xs text-relay-text-secondary truncate">
-            {snippet || 'No messages yet'}
+            {snippet}
           </p>
           {unreadCount > 0 && (
             <span className="inline-flex items-center justify-center min-w-4 h-4 px-1 text-[10px] font-mono font-medium rounded-full bg-relay-accent text-white shrink-0">

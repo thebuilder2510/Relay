@@ -1,6 +1,7 @@
 import React from 'react';
 import { Routes, Route } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
+import { DirectChatProvider } from './context/DirectChatContext';
 import { ProtectedRoute, PublicOnlyRoute } from './components/ProtectedRoute';
 import AppLayout from './layout/AppLayout';
 import EmptyChatPage from './pages/EmptyChatPage';
@@ -19,9 +20,10 @@ import NotFoundPage from './pages/NotFoundPage';
  *     -> Standalone Public-Only Routes (/login, /register)
  *     -> Standalone Operational Diagnostic Route (/diagnostic)
  *     -> ProtectedRoute
- *        -> AppLayout (Sidebar + MainContent)
- *           -> EmptyChatPage (index)
- *           -> ChatPage (dm/:userId, group/:groupId)
+ *        -> DirectChatProvider (Client-side local DM index)
+ *           -> AppLayout (Sidebar + MainContent)
+ *              -> EmptyChatPage (index)
+ *              -> ChatPage (dm/:userId, group/:groupId)
  *     -> NotFoundPage (*)
  */
 export default function App() {
@@ -51,7 +53,14 @@ export default function App() {
 
         {/* Protected Main Messaging Shell */}
         <Route element={<ProtectedRoute />}>
-          <Route path="/" element={<AppLayout />}>
+          <Route
+            path="/"
+            element={
+              <DirectChatProvider>
+                <AppLayout />
+              </DirectChatProvider>
+            }
+          >
             <Route index element={<EmptyChatPage />} />
             <Route path="dm/:userId" element={<ChatPage type="dm" />} />
             <Route path="group/:groupId" element={<ChatPage type="group" />} />

@@ -2,91 +2,28 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Search, Plus, MessageSquare, Activity, LogOut, AlertCircle, RefreshCw } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
+import { useDirectChats } from '../hooks/useDirectChats';
 import Input from '../components/Input';
 import Avatar from '../components/Avatar';
 import ConversationItem from './ConversationItem';
-
-/**
- * TEMPORARY MOCK DATA (FE-002 Layout Only)
- * Explicitly isolated placeholder data to verify sidebar scrolling, active route indicators,
- * filter tabs, unread badge styles, and responsive navigation.
- * NOTE: This data is not synchronized with the backend and will be replaced in FE-005/FE-006.
- */
-const TEMPORARY_MOCK_CONVERSATIONS = [
-  {
-    id: 'user-alice',
-    type: 'dm',
-    to: '/dm/user-alice',
-    name: 'Alice Smith',
-    snippet: 'Checking if the new API deployment finished',
-    timestamp: '14:20',
-    unreadCount: 2,
-    isOnline: true,
-  },
-  {
-    id: 'group-engineering',
-    type: 'group',
-    to: '/group/group-engineering',
-    name: 'Engineering Team',
-    snippet: 'Dave: Docker Compose config has been updated',
-    timestamp: '13:45',
-    unreadCount: 0,
-    isGroup: true,
-  },
-  {
-    id: 'user-bob',
-    type: 'dm',
-    to: '/dm/user-bob',
-    name: 'Bob Jones',
-    snippet: 'Sounds good, let us review it tomorrow morning',
-    timestamp: 'Yesterday',
-    unreadCount: 0,
-    isOnline: false,
-  },
-  {
-    id: 'group-design',
-    type: 'group',
-    to: '/group/group-design',
-    name: 'Product Design',
-    snippet: 'Precision Slate palette tokens are finalized',
-    timestamp: 'Nov 17',
-    unreadCount: 1,
-    isGroup: true,
-  },
-  {
-    id: 'user-charlie',
-    type: 'dm',
-    to: '/dm/user-charlie',
-    name: 'Charlie Davis',
-    snippet: 'Thanks for the quick confirmation!',
-    timestamp: 'Nov 16',
-    unreadCount: 0,
-    isOnline: true,
-  },
-];
+import UserSearchModal from '../components/UserSearchModal';
 
 export default function Sidebar({ className = '' }) {
   const navigate = useNavigate();
   const { user, logout, forceLocalLogout } = useAuth();
+  const { directChats } = useDirectChats();
 
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [isSearchModalOpen, setIsSearchModalOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState(null);
   const [showNetworkPrompt, setShowNetworkPrompt] = useState(false);
 
-  const filteredConversations = TEMPORARY_MOCK_CONVERSATIONS.filter((item) => {
-    const matchesFilter =
-      filter === 'all' ||
-      (filter === 'dm' && item.type === 'dm') ||
-      (filter === 'group' && item.type === 'group');
-
-    const matchesSearch =
-      !searchQuery.trim() ||
-      item.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      item.snippet.toLowerCase().includes(searchQuery.toLowerCase());
-
-    return matchesFilter && matchesSearch;
+  // In-memory filter on known contacts; zero network requests
+  const filteredConversations = (filter === 'group' ? [] : directChats).filter((item) => {
+    if (!searchQuery.trim()) return true;
+    return item.name.toLowerCase().includes(searchQuery.trim().toLowerCase());
   });
 
   const handleLogout = async () => {
@@ -146,7 +83,8 @@ export default function Sidebar({ className = '' }) {
           </Link>
           <button
             type="button"
-            title="New conversation placeholder"
+            title="New direct message"
+            onClick={() => setIsSearchModalOpen(true)}
             className="p-1.5 rounded-md text-relay-text-secondary hover:text-relay-text-primary hover:bg-relay-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-relay-accent"
           >
             <Plus className="w-4 h-4" />
@@ -193,16 +131,38 @@ export default function Sidebar({ className = '' }) {
           <div>
             {filteredConversations.map((item) => (
               <ConversationItem
-                key={item.id}
-                to={item.to}
+                key={item.userId}
+                to={`/dm/${item.userId}`}
                 name={item.name}
-                snippet={item.snippet}
-                timestamp={item.timestamp}
-                unreadCount={item.unreadCount}
-                isOnline={item.isOnline}
-                isGroup={item.isGroup}
+                snippet="Direct message"
+                isOnline={false}
+                isGroup={false}
               />
             ))}
+          </div>
+        ) : filter === 'group' ? (
+          <div className="p-6 text-center text-xs text-relay-text-muted">
+            No group conversations yet.
+          </div>
+        ) : directChats.length === 0 ? (
+          <div className="p-6 text-center space-y-3">
+            <div className="w-10 h-10 rounded-full bg-relay-elevated border border-relay-border mx-auto flex items-center justify-center text-relay-text-muted">
+              <MessageSquare className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-relay-text-primary">No conversations yet</p>
+              <p className="text-[11px] text-relay-text-secondary leading-relaxed max-w-[200px] mx-auto">
+                Search the user directory to start a direct message.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsSearchModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-relay-accent hover:bg-relay-accent-hover text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-relay-accent shadow-sm"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New message</span>
+            </button>
           </div>
         ) : (
           <div className="p-6 text-center text-xs text-relay-text-muted">
@@ -277,6 +237,12 @@ export default function Sidebar({ className = '' }) {
           </button>
         )}
       </div>
+
+      {/* User Search Dialog */}
+      <UserSearchModal
+        isOpen={isSearchModalOpen}
+        onClose={() => setIsSearchModalOpen(false)}
+      />
     </aside>
   );
 }
