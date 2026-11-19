@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Search, Plus, MessageSquare, Activity, LogOut, AlertCircle, RefreshCw } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
@@ -20,8 +20,50 @@ export default function Sidebar({ className = '' }) {
   const [logoutError, setLogoutError] = useState(null);
   const [showNetworkPrompt, setShowNetworkPrompt] = useState(false);
 
+  // Formats activity timestamp for conversation item preview
+  const formatTimestamp = (isoString) => {
+    if (!isoString) return '';
+    try {
+      const date = new Date(isoString);
+      if (isNaN(date.getTime())) return '';
+      const now = new Date();
+      const isToday =
+        date.getDate() === now.getDate() &&
+        date.getMonth() === now.getMonth() &&
+        date.getFullYear() === now.getFullYear();
+
+      if (isToday) {
+        return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      }
+
+      const yesterday = new Date(now);
+      yesterday.setDate(yesterday.getDate() - 1);
+      const isYesterday =
+        date.getDate() === yesterday.getDate() &&
+        date.getMonth() === yesterday.getMonth() &&
+        date.getFullYear() === yesterday.getFullYear();
+
+      if (isYesterday) {
+        return 'Yesterday';
+      }
+
+      return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    } catch {
+      return '';
+    }
+  };
+
+  // Sort conversations by latest activity (lastMessageAt) descending, falling back to addedAt
+  const sortedConversations = useMemo(() => {
+    return [...directChats].sort((a, b) => {
+      const timeA = a.lastMessageAt || a.addedAt || '';
+      const timeB = b.lastMessageAt || b.addedAt || '';
+      return timeB.localeCompare(timeA);
+    });
+  }, [directChats]);
+
   // In-memory filter on known contacts; zero network requests
-  const filteredConversations = (filter === 'group' ? [] : directChats).filter((item) => {
+  const filteredConversations = (filter === 'group' ? [] : sortedConversations).filter((item) => {
     if (!searchQuery.trim()) return true;
     return item.name.toLowerCase().includes(searchQuery.trim().toLowerCase());
   });
@@ -134,7 +176,8 @@ export default function Sidebar({ className = '' }) {
                 key={item.userId}
                 to={`/dm/${item.userId}`}
                 name={item.name}
-                snippet="Direct message"
+                snippet={item.lastMessage || 'Direct message'}
+                timestamp={formatTimestamp(item.lastMessageAt || item.addedAt)}
                 isOnline={false}
                 isGroup={false}
               />

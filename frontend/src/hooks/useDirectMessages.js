@@ -1,0 +1,477 @@
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { useAuth } from './useAuth';
+import { useWebSocket } from './useWebSocket';
+import { messagesApi } from '../api/messages';
+
+/**
+ * Known retryable error codes for direct messaging.
+ */
+export const RETRYABLE_ERROR_CODES = new Set([
+  'RATE_LIMITED',
+  'DEPENDENCY_UNAVAILABLE',
+  'TIMEOUT',
+  'DISCONNECTED',
+  'NOT_CONNECTED',
+]);
+
+/**
+ * Checks whether an error code can be retried.
+ *
+ * @param {string|null|undefined} code
+ * @returns {boolean}
+ */
+export function isRetryableError(code) {
+  if (!code || typeof code !== 'string') return false;
+  return RETRYABLE_ERROR_CODES.has(code);
+}
+
+/**
+ * Evaluates whether transitioning from currentStatus to nextStatus is monotonically valid.
+ * Enforces that 'sent' is terminal and can never regress.
+ *
+ * @param {string} currentStatus - 'sending' | 'sent' | 'interrupted' | 'failed'
+ * @param {string} nextStatus - 'sending' | 'sent' | 'interrupted' | 'failed'
+ * @param {string|null} [errorCode]
+ * @returns {boolean}
+ */
+export function canTransitionStatus(currentStatus, nextStatus, errorCode = null) {
+  if (currentStatus === 'sent') {
+    // sent is terminal and can never regress
+    return false;
+  }
+  if (currentStatus === 'sending') {
+    return nextStatus === 'sent' || nextStatus === 'interrupted' || nextStatus === 'failed';
+  }
+  if (currentStatus === 'interrupted') {
+    return nextStatus === 'sending' || nextStatus === 'sent';
+  }
+  if (currentStatus === 'failed') {
+    if (nextStatus === 'sent') return true;
+    if (nextStatus === 'sending') {
+      return isRetryableError(errorCode);
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Normalizes an ISO-8601 UTC timestamp string to uniform microsecond precision (6 decimal places)
+ * so lexical comparison accurately reflects chronological time across differing fractional precisions.
+ * e.g., "2026-11-20T10:00:00.123Z"    -> "2026-11-20T10:00:00.123000Z"
+ *       "2026-11-20T10:00:00.123456Z" -> "2026-11-20T10:00:00.123456Z"
+ *       "2026-11-20T10:00:00Z"         -> "2026-11-20T10:00:00.000000Z"
+ *
+ * @param {string} isoString
+ * @returns {string}
+ */
+export function normalizeIsoTimestamp(isoString) {
+  if (!isoString || typeof isoString !== 'string') return '';
+  const match = isoString.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z?$/);
+  if (!match) return isoString;
+  const base = match[1];
+  const fraction = (match[2] || '').padEnd(6, '0').slice(0, 6);
+  return `${base}.${fraction}Z`;
+}
+
+/**
+ * Compares two messages chronologically:
+ * 1. Normalized microsecond ISO-8601 string comparison.
+ * 2. Deterministic UUID tie-breaker.
+ *
+ * @param {Object} a
+ * @param {Object} b
+ * @returns {number}
+ */
+export function compareMessageOrder(a, b) {
+  const normA = normalizeIsoTimestamp(a.createdAt);
+  const normB = normalizeIsoTimestamp(b.createdAt);
+  const timeDiff = normA.localeCompare(normB);
+  if (timeDiff !== 0) return timeDiff;
+  return (a.id || '').localeCompare(b.id || '');
+}
+
+/**
+ * Merges an incoming message update with an existing message entry with strict field-level precedence.
+ * Guarantees monotonic state transitions and protects authoritative server fields from being overwritten.
+ *
+ * @param {Object} existing - Current message in state
+ * @param {Object} incoming - Newly arrived message or update
+ * @returns {Object} Merged message object
+ */
+export function mergeMessage(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+
+  const candidateStatus = incoming.status || (incoming.deliveredAt || incoming.readAt ? 'sent' : existing.status);
+  const candidateErrorCode = incoming.error?.code || null;
+
+  let targetStatus = existing.status;
+  let targetError = existing.error;
+
+  if (canTransitionStatus(existing.status, candidateStatus, candidateErrorCode)) {
+    targetStatus = candidateStatus;
+    targetError = incoming.error !== undefined ? incoming.error : (candidateStatus === 'sent' ? null : existing.error);
+  }
+
+  return {
+    id: incoming.id || existing.id,
+    senderId: incoming.senderId ?? incoming.from ?? existing.senderId,
+    recipientId: incoming.recipientId ?? incoming.receiverId ?? incoming.to ?? existing.recipientId,
+    content: incoming.content ?? existing.content,
+    createdAt: incoming.createdAt ?? existing.createdAt,
+    deliveredAt: incoming.deliveredAt !== undefined ? incoming.deliveredAt : existing.deliveredAt,
+    readAt: incoming.readAt !== undefined ? incoming.readAt : existing.readAt,
+    status: targetStatus,
+    error: targetStatus === 'sent' ? null : targetError,
+    requestId: targetStatus === 'sent' ? undefined : (incoming.requestId ?? existing.requestId),
+  };
+}
+
+/**
+ * Deduplicates and sorts messages chronologically.
+ *
+ * @param {Array<Object>} list
+ * @returns {Array<Object>}
+ */
+export function sortAndDeduplicateMessages(list) {
+  if (!Array.isArray(list)) return [];
+  const map = new Map();
+  for (const item of list) {
+    if (!item?.id) continue;
+    if (!map.has(item.id)) {
+      map.set(item.id, item);
+    } else {
+      map.set(item.id, mergeMessage(map.get(item.id), item));
+    }
+  }
+  return Array.from(map.values()).sort(compareMessageOrder);
+}
+
+/**
+ * Hook managing active direct message thread history, pagination, optimistic sending, and live updates.
+ *
+ * @param {string} activeUserId - Target conversation partner UUID
+ */
+export function useDirectMessages(activeUserId) {
+  const { user } = useAuth();
+  const currentUserId = user?.id;
+  const { isConnected, sendDirectMessage, subscribe } = useWebSocket();
+
+  const [messages, setMessages] = useState([]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingEarlier, setIsLoadingEarlier] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [nextBefore, setNextBefore] = useState(null);
+  const [error, setError] = useState(null);
+  const [loadEarlierError, setLoadEarlierError] = useState(null);
+
+  const conversationGenRef = useRef(0);
+  const abortControllerRef = useRef(null);
+
+  /**
+   * Loads initial message history when activeUserId changes.
+   * Cancels prior requests and protects against stale cross-conversation response contamination.
+   */
+  useEffect(() => {
+    conversationGenRef.current += 1;
+    const currentGen = conversationGenRef.current;
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    setMessages([]);
+    setHasMore(false);
+    setNextBefore(null);
+    setError(null);
+    setLoadEarlierError(null);
+
+    if (!activeUserId || !currentUserId || activeUserId === currentUserId) {
+      setIsLoading(false);
+      return;
+    }
+
+    setIsLoading(true);
+
+    messagesApi
+      .getDirectMessages({
+        userId: activeUserId,
+        limit: 50,
+        signal: controller.signal,
+      })
+      .then((data) => {
+        if (currentGen !== conversationGenRef.current || controller.signal.aborted) {
+          return;
+        }
+
+        const rawList = data?.messages || [];
+        const normalizedList = rawList.map((m) => ({
+          id: m.id,
+          senderId: m.senderId,
+          recipientId: m.receiverId,
+          content: m.content,
+          createdAt: m.createdAt,
+          deliveredAt: m.deliveredAt || null,
+          readAt: m.readAt || null,
+          status: 'sent',
+          error: null,
+        }));
+
+        setMessages(sortAndDeduplicateMessages(normalizedList));
+        setHasMore(Boolean(data?.page?.hasMore && data?.page?.nextBefore));
+        setNextBefore(data?.page?.nextBefore || null);
+        setIsLoading(false);
+      })
+      .catch((err) => {
+        if (currentGen !== conversationGenRef.current || controller.signal.aborted) {
+          return;
+        }
+        setError(err.message || 'Failed to load conversation history');
+        setIsLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeUserId, currentUserId]);
+
+  /**
+   * Paginates backwards to retrieve earlier messages using opaque cursor.
+   */
+  const loadEarlierMessages = useCallback(async () => {
+    if (isLoadingEarlier || !hasMore || !nextBefore || !activeUserId) {
+      return;
+    }
+
+    const currentGen = conversationGenRef.current;
+    setIsLoadingEarlier(true);
+    setLoadEarlierError(null);
+
+    try {
+      const data = await messagesApi.getDirectMessages({
+        userId: activeUserId,
+        limit: 50,
+        before: nextBefore,
+      });
+
+      if (currentGen !== conversationGenRef.current) {
+        return;
+      }
+
+      const rawList = data?.messages || [];
+      const normalizedList = rawList.map((m) => ({
+        id: m.id,
+        senderId: m.senderId,
+        recipientId: m.receiverId,
+        content: m.content,
+        createdAt: m.createdAt,
+        deliveredAt: m.deliveredAt || null,
+        readAt: m.readAt || null,
+        status: 'sent',
+        error: null,
+      }));
+
+      setMessages((prev) => sortAndDeduplicateMessages([...normalizedList, ...prev]));
+      setHasMore(Boolean(data?.page?.hasMore && data?.page?.nextBefore));
+      setNextBefore(data?.page?.nextBefore || null);
+    } catch (err) {
+      if (currentGen !== conversationGenRef.current) return;
+      setLoadEarlierError(err.message || 'Failed to load earlier messages');
+    } finally {
+      if (currentGen === conversationGenRef.current) {
+        setIsLoadingEarlier(false);
+      }
+    }
+  }, [isLoadingEarlier, hasMore, nextBefore, activeUserId]);
+
+  /**
+   * Subscribes to live incoming direct messages for the active conversation.
+   * Only appends if the message sender matches activeUserId.
+   */
+  useEffect(() => {
+    if (!activeUserId) return;
+
+    const unsubscribe = subscribe('receive_message', (payload) => {
+      if (!payload || payload.from !== activeUserId) {
+        return;
+      }
+
+      const incoming = {
+        id: payload.id,
+        senderId: payload.from,
+        recipientId: currentUserId,
+        content: payload.content,
+        createdAt: payload.createdAt,
+        deliveredAt: null,
+        readAt: null,
+        status: 'sent',
+        error: null,
+      };
+
+      setMessages((prev) => sortAndDeduplicateMessages([...prev, incoming]));
+    });
+
+    return unsubscribe;
+  }, [activeUserId, currentUserId, subscribe]);
+
+  /**
+   * Sends an outgoing direct message with optimistic local rendering.
+   *
+   * @param {string} content
+   * @returns {Promise<{ ok: boolean, messageId?: string, error?: any }>}
+   */
+  const sendMessage = useCallback(
+    async (content) => {
+      if (!content || typeof content !== 'string') return { ok: false };
+      const trimmed = content.trim();
+      if (!trimmed || !activeUserId || !currentUserId) return { ok: false };
+
+      const messageId = crypto.randomUUID();
+      const requestId = crypto.randomUUID();
+
+      const optimisticMsg = {
+        id: messageId,
+        senderId: currentUserId,
+        recipientId: activeUserId,
+        content: trimmed,
+        createdAt: new Date().toISOString(),
+        deliveredAt: null,
+        readAt: null,
+        status: 'sending',
+        error: null,
+        requestId,
+      };
+
+      // Optimistically append to state
+      setMessages((prev) => sortAndDeduplicateMessages([...prev, optimisticMsg]));
+
+      try {
+        await sendDirectMessage({
+          id: messageId,
+          to: activeUserId,
+          content: trimmed,
+          requestId,
+        });
+
+        // Mark as sent upon server ACK
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? mergeMessage(m, { status: 'sent', error: null })
+              : m
+          )
+        );
+
+        return { ok: true, messageId, content: trimmed };
+      } catch (err) {
+        const errCode = err?.code || 'FAILED';
+        const isInterrupted = errCode === 'NOT_CONNECTED' || errCode === 'DISCONNECTED' || errCode === 'TIMEOUT';
+
+        const nextStatus = isInterrupted ? 'interrupted' : 'failed';
+        const nextError = {
+          code: errCode,
+          message: isInterrupted
+            ? (errCode === 'NOT_CONNECTED' ? 'WebSocket is not connected' : 'Sending interrupted — connection lost')
+            : (err?.message || 'Failed to send message'),
+        };
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? mergeMessage(m, { status: nextStatus, error: nextError })
+              : m
+          )
+        );
+
+        return { ok: false, error: nextError };
+      }
+    },
+    [activeUserId, currentUserId, sendDirectMessage]
+  );
+
+  /**
+   * Retries sending an interrupted or failed message.
+   * Preserves message ID, recipient, and content; generates a new requestId.
+   *
+   * @param {string} messageId
+   */
+  const retryMessage = useCallback(
+    async (messageId) => {
+      const msg = messages.find((m) => m.id === messageId);
+      if (!msg) return;
+
+      // Only retryable errors or interrupted messages can be retried
+      if (msg.status === 'sent') return;
+      if (msg.status === 'failed' && !isRetryableError(msg.error?.code)) return;
+
+      const newRequestId = crypto.randomUUID();
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? mergeMessage(m, { status: 'sending', error: null, requestId: newRequestId })
+            : m
+        )
+      );
+
+      try {
+        await sendDirectMessage({
+          id: msg.id,
+          to: msg.recipientId,
+          content: msg.content,
+          requestId: newRequestId,
+        });
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? mergeMessage(m, { status: 'sent', error: null })
+              : m
+          )
+        );
+
+        return { ok: true, messageId: msg.id, content: msg.content };
+      } catch (err) {
+        const errCode = err?.code || 'FAILED';
+        const isInterrupted = errCode === 'NOT_CONNECTED' || errCode === 'DISCONNECTED' || errCode === 'TIMEOUT';
+
+        const nextStatus = isInterrupted ? 'interrupted' : 'failed';
+        const nextError = {
+          code: errCode,
+          message: isInterrupted
+            ? (errCode === 'NOT_CONNECTED' ? 'WebSocket is not connected' : 'Sending interrupted — connection lost')
+            : (err?.message || 'Failed to send message'),
+        };
+
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? mergeMessage(m, { status: nextStatus, error: nextError })
+              : m
+          )
+        );
+
+        return { ok: false, error: nextError };
+      }
+    },
+    [messages, sendDirectMessage]
+  );
+
+  return {
+    messages,
+    isLoading,
+    isLoadingEarlier,
+    hasMore,
+    error,
+    loadEarlierError,
+    loadEarlierMessages,
+    sendMessage,
+    retryMessage,
+    isConnected,
+  };
+}
+
+export default useDirectMessages;

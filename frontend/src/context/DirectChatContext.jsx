@@ -1,5 +1,6 @@
 import React, { createContext, useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { useAuth } from '../hooks/useAuth';
+import { useWebSocket } from '../hooks/useWebSocket';
 import { getStoredDirectChats, saveStoredDirectChats } from '../utils/storage';
 
 export const DirectChatContext = createContext(null);
@@ -58,10 +59,13 @@ export function DirectChatProvider({ children }) {
       const current = directChatsRef.current;
       const filtered = current.filter((c) => c.userId !== trimmedId);
 
+      const existing = current.find((c) => c.userId === trimmedId);
       const updatedEntry = {
         userId: trimmedId,
         name: trimmedName,
-        addedAt: new Date().toISOString(),
+        addedAt: existing?.addedAt || new Date().toISOString(),
+        ...(existing?.lastMessage ? { lastMessage: existing.lastMessage } : {}),
+        ...(existing?.lastMessageAt ? { lastMessageAt: existing.lastMessageAt } : {}),
       };
 
       const nextChats = [updatedEntry, ...filtered];
@@ -110,14 +114,69 @@ export function DirectChatProvider({ children }) {
     [currentUserId]
   );
 
+  /**
+   * Updates a contact's latest activity (e.g. from incoming message or outbound ACK)
+   * and bumps them to the top of the conversation list.
+   */
+  const updateContactActivity = useCallback(
+    (userId, { name, lastMessage, lastMessageAt } = {}) => {
+      if (!userId || typeof userId !== 'string' || !currentUserId) return;
+      const trimmedId = userId.trim();
+      if (!trimmedId) return;
+
+      const current = directChatsRef.current;
+      const existing = current.find((c) => c.userId === trimmedId);
+      const filtered = current.filter((c) => c.userId !== trimmedId);
+
+      const resolvedName =
+        (name && typeof name === 'string' && name.trim()) ||
+        existing?.name ||
+        `User (${trimmedId.slice(0, 8)})`;
+      const resolvedAddedAt = existing?.addedAt || new Date().toISOString();
+      const resolvedActivityAt = lastMessageAt || new Date().toISOString();
+
+      const updatedEntry = {
+        userId: trimmedId,
+        name: resolvedName,
+        addedAt: resolvedAddedAt,
+        lastMessage: lastMessage || existing?.lastMessage,
+        lastMessageAt: resolvedActivityAt,
+      };
+
+      const nextChats = [updatedEntry, ...filtered];
+      directChatsRef.current = nextChats;
+
+      setDirectChats(nextChats);
+      saveStoredDirectChats(currentUserId, nextChats);
+    },
+    [currentUserId]
+  );
+
+  // Global WebSocket listener for inbound direct messages (receive_message)
+  const { subscribe } = useWebSocket();
+
+  useEffect(() => {
+    if (!subscribe) return;
+    const unsubscribe = subscribe('receive_message', (payload) => {
+      if (!payload?.from) return;
+      updateContactActivity(payload.from, {
+        name: payload.name,
+        lastMessage: payload.content,
+        lastMessageAt: payload.createdAt,
+      });
+    });
+    return unsubscribe;
+  }, [subscribe, updateContactActivity]);
+
   const value = useMemo(
     () => ({
       directChats,
       addDirectChat,
       getDirectChat,
       removeDirectChat,
+      updateContactActivity,
     }),
-    [directChats, addDirectChat, getDirectChat, removeDirectChat]
+    [directChats, addDirectChat, getDirectChat, removeDirectChat, updateContactActivity]
   );
 
   return <DirectChatContext.Provider value={value}>{children}</DirectChatContext.Provider>;

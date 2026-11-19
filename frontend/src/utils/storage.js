@@ -53,6 +53,7 @@ function sanitizeDirectChats(rawList) {
           userId: trimmedId,
           name: item.name.trim(),
           addedAt: typeof item.addedAt === 'string' ? item.addedAt : new Date().toISOString(),
+          ...(typeof item.lastMessageAt === 'string' ? { lastMessageAt: item.lastMessageAt } : {}),
         });
       }
     }
