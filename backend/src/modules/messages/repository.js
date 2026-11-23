@@ -67,8 +67,10 @@ export const messagesRepository = {
   },
 
   /**
-   * Persists a direct message using atomic PostgreSQL ON CONFLICT (id) DO NOTHING.
+   * Persists a direct message and updates its conversation metadata atomically within a single PostgreSQL transaction.
    * If a conflict occurs on id, retrieves the existing row and compares sender_id, receiver_id, and content.
+   * Duplicate messages do not update conversation metadata.
+   * Monotonic check ensures out-of-order or concurrent older messages cannot overwrite newer conversation metadata.
    *
    * @param {Object} params
    * @param {string} params.id - Client-generated message UUID
@@ -78,63 +80,110 @@ export const messagesRepository = {
    * @returns {Promise<{ status: 'inserted' | 'idempotent_duplicate' | 'conflict', message: Object }>}
    */
   async createDirectMessageWithIdempotency({ id, senderId, receiverId, content }) {
-    const insertQuery = `
-      INSERT INTO messages (id, sender_id, receiver_id, content)
-      VALUES ($1, $2, $3, $4)
-      ON CONFLICT (id) DO NOTHING
-      RETURNING
-        id,
-        sender_id,
-        receiver_id,
-        content,
-        created_at,
-        delivered_at,
-        read_at;
-    `;
-    const insertResult = await pool.query(insertQuery, [id, senderId, receiverId, content]);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
 
-    if (insertResult.rows.length > 0) {
+      const insertQuery = `
+        INSERT INTO messages (id, sender_id, receiver_id, content)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (id) DO NOTHING
+        RETURNING
+          id,
+          sender_id,
+          receiver_id,
+          content,
+          created_at,
+          delivered_at,
+          read_at;
+      `;
+      const insertResult = await client.query(insertQuery, [id, senderId, receiverId, content]);
+
+      if (insertResult.rows.length > 0) {
+        const message = insertResult.rows[0];
+        const user1Id = senderId < receiverId ? senderId : receiverId;
+        const user2Id = senderId < receiverId ? receiverId : senderId;
+
+        const upsertConversationQuery = `
+          INSERT INTO direct_conversations (
+            user1_id,
+            user2_id,
+            last_message_id,
+            last_message_at,
+            created_at,
+            updated_at
+          )
+          VALUES ($1, $2, $3, $4, now(), now())
+          ON CONFLICT (user1_id, user2_id) DO UPDATE
+          SET
+            last_message_id = EXCLUDED.last_message_id,
+            last_message_at = EXCLUDED.last_message_at,
+            updated_at = now()
+          WHERE
+            direct_conversations.last_message_at < EXCLUDED.last_message_at
+            OR (
+              direct_conversations.last_message_at = EXCLUDED.last_message_at
+              AND direct_conversations.last_message_id < EXCLUDED.last_message_id
+            );
+        `;
+        await client.query(upsertConversationQuery, [
+          user1Id,
+          user2Id,
+          message.id,
+          message.created_at,
+        ]);
+
+        await client.query('COMMIT');
+        return {
+          status: 'inserted',
+          message,
+        };
+      }
+
+      const selectQuery = `
+        SELECT
+          id,
+          sender_id,
+          receiver_id,
+          content,
+          created_at,
+          delivered_at,
+          read_at
+        FROM messages
+        WHERE id = $1;
+      `;
+      const selectResult = await client.query(selectQuery, [id]);
+      const existing = selectResult.rows[0];
+
+      if (!existing) {
+        throw new Error('Concurrent message insertion failed to resolve');
+      }
+
+      const isMatch =
+        existing.sender_id === senderId &&
+        existing.receiver_id === receiverId &&
+        existing.content === content;
+
+      if (isMatch) {
+        // Idempotent duplicate: commit cleanly without updating conversation metadata
+        await client.query('COMMIT');
+        return {
+          status: 'idempotent_duplicate',
+          message: existing,
+        };
+      }
+
+      await client.query('ROLLBACK');
       return {
-        status: 'inserted',
-        message: insertResult.rows[0],
-      };
-    }
-
-    const selectQuery = `
-      SELECT
-        id,
-        sender_id,
-        receiver_id,
-        content,
-        created_at,
-        delivered_at,
-        read_at
-      FROM messages
-      WHERE id = $1;
-    `;
-    const selectResult = await pool.query(selectQuery, [id]);
-    const existing = selectResult.rows[0];
-
-    if (!existing) {
-      throw new Error('Concurrent message insertion failed to resolve');
-    }
-
-    const isMatch =
-      existing.sender_id === senderId &&
-      existing.receiver_id === receiverId &&
-      existing.content === content;
-
-    if (isMatch) {
-      return {
-        status: 'idempotent_duplicate',
+        status: 'conflict',
         message: existing,
       };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-
-    return {
-      status: 'conflict',
-      message: existing,
-    };
   },
 
   /**

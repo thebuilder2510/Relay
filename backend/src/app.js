@@ -15,6 +15,7 @@ import { authenticate } from './core/middleware/authenticate.js';
 import { authRouter } from './modules/auth/routes.js';
 import { usersRouter } from './modules/users/routes.js';
 import { messagesRouter } from './modules/messages/routes.js';
+import { conversationsRouter } from './modules/conversations/routes.js';
 import { groupsRouter } from './modules/groups/routes.js';
 import { AppError } from './core/errors/appError.js';
 import { ERROR_CODES } from './core/errors/errorCodes.js';
@@ -406,6 +407,80 @@ const openApiSpec = {
         },
       },
     },
+    '/conversations': {
+      get: {
+        tags: ['Conversations'],
+        summary: 'List direct conversations',
+        description: 'Returns keyset-paginated list of direct conversations for the authenticated user ordered by latest activity.',
+        parameters: [
+          {
+            name: 'limit',
+            in: 'query',
+            description: 'Number of conversations to return (1–100, default 50)',
+            schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 },
+          },
+          {
+            name: 'cursor',
+            in: 'query',
+            description: 'Opaque base64url keyset cursor from previous page',
+            schema: { type: 'string' },
+          },
+        ],
+        responses: {
+          '200': {
+            description: 'Paginated direct conversations',
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    conversations: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string', format: 'uuid' },
+                          otherParticipant: {
+                            type: 'object',
+                            properties: {
+                              id: { type: 'string', format: 'uuid' },
+                              name: { type: 'string' },
+                            },
+                          },
+                          lastMessage: {
+                            type: 'object',
+                            properties: {
+                              id: { type: 'string', format: 'uuid' },
+                              senderId: { type: 'string', format: 'uuid' },
+                              content: { type: 'string' },
+                              createdAt: { type: 'string', format: 'date-time' },
+                            },
+                          },
+                          lastMessageAt: { type: 'string', format: 'date-time' },
+                          createdAt: { type: 'string', format: 'date-time' },
+                          updatedAt: { type: 'string', format: 'date-time' },
+                        },
+                      },
+                    },
+                    page: {
+                      type: 'object',
+                      properties: {
+                        limit: { type: 'integer' },
+                        nextCursor: { type: 'string', nullable: true },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          '400': { description: 'Validation error (invalid limit or malformed cursor)' },
+          '401': { description: 'Missing or invalid authentication token' },
+          '429': { description: 'Rate limit exceeded' },
+          '500': { description: 'Internal server error' },
+        },
+      },
+    },
     '/api/v1/groups': {
       post: {
         summary: 'Create group',
@@ -772,6 +847,7 @@ app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 app.use('/api/v1/auth', authRouter);
 app.use('/api/v1/users', usersRouter);
 app.use('/api/v1/messages', messagesRouter);
+app.use('/api/v1/conversations', conversationsRouter);
 app.use('/api/v1/groups', groupsRouter);
 
 // -------------------------------------------------------------
