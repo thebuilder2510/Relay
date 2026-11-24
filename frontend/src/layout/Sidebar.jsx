@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Search, Plus, MessageSquare, Activity, LogOut, AlertCircle, RefreshCw } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { useDirectChats } from '../hooks/useDirectChats';
+import { compareConversations } from '../context/DirectChatContext';
 import Input from '../components/Input';
 import Avatar from '../components/Avatar';
 import ConversationItem from './ConversationItem';
@@ -11,7 +12,15 @@ import UserSearchModal from '../components/UserSearchModal';
 export default function Sidebar({ className = '' }) {
   const navigate = useNavigate();
   const { user, logout, forceLocalLogout } = useAuth();
-  const { directChats } = useDirectChats();
+  const {
+    directChats,
+    isLoading,
+    isLoadingMore,
+    error,
+    hasMore,
+    loadMoreConversations,
+    refreshConversations,
+  } = useDirectChats();
 
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -53,13 +62,9 @@ export default function Sidebar({ className = '' }) {
     }
   };
 
-  // Sort conversations by latest activity (lastMessageAt) descending, falling back to addedAt
+  // Sort conversations by monotonic activity: (normalized lastMessageAt, lastMessageId)
   const sortedConversations = useMemo(() => {
-    return [...directChats].sort((a, b) => {
-      const timeA = a.lastMessageAt || a.addedAt || '';
-      const timeB = b.lastMessageAt || b.addedAt || '';
-      return timeB.localeCompare(timeA);
-    });
+    return [...directChats].sort(compareConversations);
   }, [directChats]);
 
   // In-memory filter on known contacts; zero network requests
@@ -169,19 +174,74 @@ export default function Sidebar({ className = '' }) {
 
       {/* Conversation List */}
       <div className="flex-1 overflow-y-auto min-h-0">
-        {filteredConversations.length > 0 ? (
+        {isLoading && directChats.length === 0 ? (
+          /* Loading Skeletons */
+          <div className="p-3 space-y-3">
+            {[1, 2, 3].map((idx) => (
+              <div key={idx} className="flex items-center gap-3 animate-pulse">
+                <div className="w-10 h-10 rounded-full bg-relay-elevated shrink-0" />
+                <div className="flex-1 space-y-2 py-1 min-w-0">
+                  <div className="h-3 bg-relay-elevated rounded w-1/3" />
+                  <div className="h-2.5 bg-relay-elevated/60 rounded w-2/3" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : error && directChats.length === 0 ? (
+          /* Error State with Retry */
+          <div className="p-6 text-center space-y-3">
+            <div className="w-10 h-10 rounded-full bg-relay-status-error/10 border border-relay-status-error/30 mx-auto flex items-center justify-center text-relay-status-error">
+              <AlertCircle className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-xs font-medium text-relay-text-primary">Failed to load conversations</p>
+              <p className="text-[11px] text-relay-text-secondary leading-relaxed">
+                {error.message || 'Unable to connect to the Relay server.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={refreshConversations}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-relay-elevated hover:bg-[#30363D] text-relay-text-primary transition-colors border border-relay-border"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : filteredConversations.length > 0 ? (
           <div>
             {filteredConversations.map((item) => (
               <ConversationItem
                 key={item.userId}
                 to={`/dm/${item.userId}`}
                 name={item.name}
-                snippet={item.lastMessage || 'Direct message'}
+                snippet={item.lastMessage || (item.isTemporary ? 'Draft' : 'Direct message')}
                 timestamp={formatTimestamp(item.lastMessageAt || item.addedAt)}
                 isOnline={false}
                 isGroup={false}
               />
             ))}
+
+            {/* Pagination Controls */}
+            {hasMore && (
+              <div className="p-3 text-center border-t border-relay-border-subtle">
+                <button
+                  type="button"
+                  disabled={isLoadingMore}
+                  onClick={loadMoreConversations}
+                  className="w-full py-1.5 px-3 rounded text-xs font-medium text-relay-text-secondary hover:text-relay-text-primary hover:bg-relay-elevated transition-colors disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                >
+                  {isLoadingMore ? (
+                    <>
+                      <span className="w-3.5 h-3.5 border-2 border-relay-text-secondary border-t-transparent rounded-full animate-spin inline-block" />
+                      <span>Loading earlier...</span>
+                    </>
+                  ) : (
+                    <span>Load earlier conversations</span>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
         ) : filter === 'group' ? (
           <div className="p-6 text-center text-xs text-relay-text-muted">

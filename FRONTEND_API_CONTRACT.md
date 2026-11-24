@@ -382,6 +382,8 @@ Mounted via `messagesRouter` at `/api/v1/messages` ([backend/src/modules/message
   - Route: [backend/src/modules/conversations/routes.js](file:///c:/Users/HP/Downloads/Message%20app/backend/src/modules/conversations/routes.js)
   - Service: [backend/src/modules/conversations/service.js](file:///c:/Users/HP/Downloads/Message%20app/backend/src/modules/conversations/service.js)
   - Repository: [backend/src/modules/conversations/repository.js](file:///c:/Users/HP/Downloads/Message%20app/backend/src/modules/conversations/repository.js)
+  - Frontend Client: [frontend/src/api/conversations.js](file:///c:/Users/HP/Downloads/Message%20app/frontend/src/api/conversations.js)
+  - Frontend Context: [frontend/src/context/DirectChatContext.jsx](file:///c:/Users/HP/Downloads/Message%20app/frontend/src/context/DirectChatContext.jsx)
 
 ---
 

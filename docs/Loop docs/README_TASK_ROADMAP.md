@@ -26,6 +26,7 @@ Before starting any task, inspect the current repository state and the relevant 
 | TASK-016 | Presence Sweeper, Online Snapshot and Events | TASK-015 | Owns expiry sweeping, snapshots, cross-instance coordination, and online/offline event publication. |
 | TASK-017 | Presence-Based Message Delivery Reconciliation | TASK-009, TASK-010, TASK-015, TASK-016 | Send-time delivery and reconnect reconciliation; reconnect does not replay message bodies. |
 | TASK-018 | Persistent Direct Conversations & Latest Message Tracking | TASK-007, TASK-009 | Direct conversation persistence, canonical ordering, monotonic updates, and GET /api/v1/conversations. |
+| TASK-019 | Frontend Persistent Conversation Integration | TASK-018 | Authoritative backend conversation hydration, microsecond ordering, race condition mitigation, and keyset pagination. |
 
 Dependencies are hard prerequisites, not a requirement to execute tasks strictly in numeric order. Where independent tasks are available, select the next task deliberately and obtain explicit approval before implementation.
 
@@ -159,4 +160,4 @@ Do not mark a task complete merely because code was written. Report `Passed`, `F
 
 ## 8. Current roadmap status
 
-All TASK-001 through TASK-018 start as **Not started** unless the developer explicitly records a different status after review and acceptance. This roadmap does not claim that any task has been implemented, verified, or accepted.
+All TASK-001 through TASK-019 start as **Not started** unless the developer explicitly records a different status after review and acceptance. This roadmap does not claim that any task has been implemented, verified, or accepted.
