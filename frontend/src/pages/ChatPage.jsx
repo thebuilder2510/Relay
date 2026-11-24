@@ -48,6 +48,7 @@ export default function ChatPage({ type = 'dm' }) {
     loadEarlierMessages,
     sendMessage,
     retryMessage,
+    discardMessage,
     isConnected,
   } = useDirectMessages(isGroup ? null : userId);
 
@@ -112,9 +113,10 @@ export default function ChatPage({ type = 'dm' }) {
       if (result?.ok && result?.content) {
         // Outbound messages update sidebar activity strictly after server ACK
         updateContactActivity(userId, {
+          messageId: result.messageId,
           name: contact?.name,
           lastMessage: result.content,
-          lastMessageAt: new Date().toISOString(),
+          lastMessageAt: result.createdAt || new Date().toISOString(),
         });
       }
       return result;
@@ -129,14 +131,23 @@ export default function ChatPage({ type = 'dm' }) {
       if (result?.ok && result?.content) {
         // Retried messages update sidebar activity strictly after server ACK
         updateContactActivity(userId, {
+          messageId: result.messageId,
           name: contact?.name,
           lastMessage: result.content,
-          lastMessageAt: new Date().toISOString(),
+          lastMessageAt: result.createdAt || new Date().toISOString(),
         });
       }
       return result;
     },
     [retryMessage, updateContactActivity, userId, contact?.name]
+  );
+
+  // Discard message from local queue and state
+  const handleDiscard = useCallback(
+    (messageId) => {
+      discardMessage(messageId);
+    },
+    [discardMessage]
   );
 
   return (
@@ -277,6 +288,7 @@ export default function ChatPage({ type = 'dm' }) {
                     message={message}
                     isOwn={message.senderId === currentUserId}
                     onRetry={handleRetry}
+                    onDiscard={handleDiscard}
                   />
                 ))}
               </div>

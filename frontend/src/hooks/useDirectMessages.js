@@ -88,7 +88,11 @@ export function compareMessageOrder(a, b) {
   const normB = normalizeIsoTimestamp(b.createdAt);
   const timeDiff = normA.localeCompare(normB);
   if (timeDiff !== 0) return timeDiff;
-  return (a.id || '').localeCompare(b.id || '');
+  const idA = (a.id || '').toLowerCase();
+  const idB = (b.id || '').toLowerCase();
+  if (idA < idB) return -1;
+  if (idA > idB) return 1;
+  return 0;
 }
 
 /**
@@ -156,7 +160,14 @@ export function sortAndDeduplicateMessages(list) {
 export function useDirectMessages(activeUserId) {
   const { user } = useAuth();
   const currentUserId = user?.id;
-  const { isConnected, sendDirectMessage, subscribe } = useWebSocket();
+  const {
+    isConnected,
+    sendDirectMessage,
+    subscribe,
+    reconcileSettledMessages,
+    retryHead,
+    discardHead,
+  } = useWebSocket();
 
   const [messages, setMessages] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -220,7 +231,11 @@ export function useDirectMessages(activeUserId) {
           error: null,
         }));
 
-        setMessages(sortAndDeduplicateMessages(normalizedList));
+        if (typeof reconcileSettledMessages === 'function') {
+          reconcileSettledMessages(rawList);
+        }
+
+        setMessages((prev) => sortAndDeduplicateMessages([...normalizedList, ...prev]));
         setHasMore(Boolean(data?.page?.hasMore && data?.page?.nextBefore));
         setNextBefore(data?.page?.nextBefore || null);
         setIsLoading(false);
@@ -236,7 +251,7 @@ export function useDirectMessages(activeUserId) {
     return () => {
       controller.abort();
     };
-  }, [activeUserId, currentUserId]);
+  }, [activeUserId, currentUserId, reconcileSettledMessages]);
 
   /**
    * Paginates backwards to retrieve earlier messages using opaque cursor.
@@ -318,6 +333,50 @@ export function useDirectMessages(activeUserId) {
   }, [activeUserId, currentUserId, subscribe]);
 
   /**
+   * Subscribes to reconnection events to reconcile settled messages and refresh history.
+   */
+  useEffect(() => {
+    if (!subscribe || !activeUserId || !currentUserId || activeUserId === currentUserId) {
+      return;
+    }
+
+    const unsubscribe = subscribe('reconnected', async () => {
+      const currentGen = conversationGenRef.current;
+      try {
+        const data = await messagesApi.getDirectMessages({
+          userId: activeUserId,
+          limit: 50,
+        });
+
+        if (currentGen !== conversationGenRef.current) return;
+
+        const rawList = data?.messages || [];
+        const normalizedList = rawList.map((m) => ({
+          id: m.id,
+          senderId: m.senderId,
+          recipientId: m.receiverId,
+          content: m.content,
+          createdAt: m.createdAt,
+          deliveredAt: m.deliveredAt || null,
+          readAt: m.readAt || null,
+          status: 'sent',
+          error: null,
+        }));
+
+        if (typeof reconcileSettledMessages === 'function') {
+          reconcileSettledMessages(rawList);
+        }
+
+        setMessages((prev) => sortAndDeduplicateMessages([...normalizedList, ...prev]));
+      } catch (err) {
+        // Handled silently during background reconnect recovery
+      }
+    });
+
+    return unsubscribe;
+  }, [subscribe, activeUserId, currentUserId, reconcileSettledMessages]);
+
+  /**
    * Sends an outgoing direct message with optimistic local rendering.
    *
    * @param {string} content
@@ -348,15 +407,26 @@ export function useDirectMessages(activeUserId) {
       // Optimistically append to state
       setMessages((prev) => sortAndDeduplicateMessages([...prev, optimisticMsg]));
 
+      const handleStatusChange = (nextStatus, nextError) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? mergeMessage(m, { status: nextStatus, error: nextError })
+              : m
+          )
+        );
+      };
+
       try {
         await sendDirectMessage({
           id: messageId,
           to: activeUserId,
           content: trimmed,
           requestId,
+          onStatusChange: handleStatusChange,
         });
 
-        // Mark as sent upon server ACK
+        // Mark as sent upon server ACK or REST reconciliation
         setMessages((prev) =>
           prev.map((m) =>
             m.id === messageId
@@ -365,7 +435,7 @@ export function useDirectMessages(activeUserId) {
           )
         );
 
-        return { ok: true, messageId, content: trimmed };
+        return { ok: true, messageId, content: trimmed, createdAt: optimisticMsg.createdAt };
       } catch (err) {
         const errCode = err?.code || 'FAILED';
         const isInterrupted = errCode === 'NOT_CONNECTED' || errCode === 'DISCONNECTED' || errCode === 'TIMEOUT';
@@ -394,25 +464,38 @@ export function useDirectMessages(activeUserId) {
 
   /**
    * Retries sending an interrupted or failed message.
-   * Preserves message ID, recipient, and content; generates a new requestId.
+   * Preserves message ID, recipient, and content; resumes head if queued or enqueues anew.
    *
    * @param {string} messageId
    */
   const retryMessage = useCallback(
     async (messageId) => {
       const msg = messages.find((m) => m.id === messageId);
-      if (!msg) return;
+      if (!msg) return { ok: false };
 
       // Only retryable errors or interrupted messages can be retried
-      if (msg.status === 'sent') return;
-      if (msg.status === 'failed' && !isRetryableError(msg.error?.code)) return;
+      if (msg.status === 'sent') return { ok: false };
+      if (msg.status === 'failed' && !isRetryableError(msg.error?.code)) return { ok: false };
 
-      const newRequestId = crypto.randomUUID();
+      // First attempt to resume paused queue head
+      if (retryHead && retryHead(messageId)) {
+        return { ok: true, messageId, content: msg.content, createdAt: msg.createdAt };
+      }
+
+      const handleStatusChange = (nextStatus, nextError) => {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? mergeMessage(m, { status: nextStatus, error: nextError })
+              : m
+          )
+        );
+      };
 
       setMessages((prev) =>
         prev.map((m) =>
           m.id === messageId
-            ? mergeMessage(m, { status: 'sending', error: null, requestId: newRequestId })
+            ? mergeMessage(m, { status: 'sending', error: null })
             : m
         )
       );
@@ -422,7 +505,7 @@ export function useDirectMessages(activeUserId) {
           id: msg.id,
           to: msg.recipientId,
           content: msg.content,
-          requestId: newRequestId,
+          onStatusChange: handleStatusChange,
         });
 
         setMessages((prev) =>
@@ -433,7 +516,7 @@ export function useDirectMessages(activeUserId) {
           )
         );
 
-        return { ok: true, messageId: msg.id, content: msg.content };
+        return { ok: true, messageId: msg.id, content: msg.content, createdAt: msg.createdAt || new Date().toISOString() };
       } catch (err) {
         const errCode = err?.code || 'FAILED';
         const isInterrupted = errCode === 'NOT_CONNECTED' || errCode === 'DISCONNECTED' || errCode === 'TIMEOUT';
@@ -457,7 +540,23 @@ export function useDirectMessages(activeUserId) {
         return { ok: false, error: nextError };
       }
     },
-    [messages, sendDirectMessage]
+    [messages, retryHead, sendDirectMessage]
+  );
+
+  /**
+   * Discards an unresolved or interrupted message, unblocking the FIFO queue if at head.
+   *
+   * @param {string} messageId
+   */
+  const discardMessage = useCallback(
+    (messageId) => {
+      if (!messageId) return;
+      if (discardHead) {
+        discardHead(messageId);
+      }
+      setMessages((prev) => prev.filter((m) => m.id !== messageId));
+    },
+    [discardHead]
   );
 
   return {
@@ -470,6 +569,7 @@ export function useDirectMessages(activeUserId) {
     loadEarlierMessages,
     sendMessage,
     retryMessage,
+    discardMessage,
     isConnected,
   };
 }

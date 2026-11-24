@@ -1,36 +1,55 @@
 import React, { createContext, useState, useEffect, useRef, useCallback } from 'react';
 import { useAuth } from '../hooks/useAuth';
+import {
+  createFifoQueueEngine,
+  NON_RETRYABLE_ERRORS,
+} from './fifoQueueEngine';
 
 export const WebSocketContext = createContext(null);
+export { NON_RETRYABLE_ERRORS };
+
+const MAX_RECONNECT_ATTEMPTS = 10;
+const INITIAL_BACKOFF_MS = 1000;
+const BACKOFF_MULTIPLIER = 1.5;
+const MAX_BACKOFF_MS = 30000; // 30s cap per baseline spec
+const JITTER_FACTOR = 0.2; // +/- 20%
+const STABILIZATION_WINDOW_MS = 5000; // 5s sustained connection resets attempts
 
 /**
  * WebSocketProvider
  *
- * Manages the native WebSocket lifecycle for direct messaging.
- * - Authenticated connection to /ws using browser session cookie.
- * - Request-Response correlation with unique requestIds for send_message.
- * - Global event dispatch for inbound frames (receive_message, ack, error).
- * - Immediate rejection with NOT_CONNECTED if transmission is attempted while closed.
- * - Immediate cleanup of all pending requests on socket drop with DISCONNECTED.
- * - Strict FE-006 boundary: No automatic reconnect backoff loop; no offline message queue.
+ * Implements FE-006:
+ * - Exponential backoff with jitter and 5s stabilization window.
+ * - Single-lane in-memory FIFO outbound queue (Head-of-Line blocking) via fifoQueueEngine.
+ * - Shared atomic settlement (settleHeadSuccess) for both WebSocket ACKs and REST recovery.
+ * - QUEUE-014 REST recovery queue reconciliation (reconcileSettledMessages).
+ * - Multi-field ownership validation (id, senderId, receiverId).
+ * - Strict local close code whitelist (1000 & 3000 only).
+ * - React Strict Mode lifecycle separation.
+ * - Window online/offline event handlers.
  */
 export function WebSocketProvider({ children }) {
   const { user } = useAuth();
   const currentUserId = user?.id;
+  const currentUserIdRef = useRef(currentUserId);
+  currentUserIdRef.current = currentUserId;
 
   const [connectionStatus, setConnectionStatus] = useState('disconnected'); // 'connecting' | 'connected' | 'disconnected'
-  const wsRef = useRef(null);
-  const pendingRequests = useRef(new Map());
-  const subscribersRef = useRef(new Map());
+  const [isQueuePaused, setIsQueuePaused] = useState(false);
 
-  // Helper to reject all in-flight correlated requests
-  const cleanupPendingRequests = useCallback((reason = 'Connection closed before server acknowledged message') => {
-    for (const [requestId, entry] of pendingRequests.current.entries()) {
-      clearTimeout(entry.timeoutId);
-      entry.reject({ code: 'DISCONNECTED', message: reason });
-    }
-    pendingRequests.current.clear();
-  }, []);
+  const wsRef = useRef(null);
+  const sessionGenRef = useRef(0);
+  const connectionGenRef = useRef(0);
+  const hasConnectedRef = useRef(false); // Distinguishes initial connection from reconnection
+
+  // Independent timer token refs
+  const reconnectTokenRef = useRef(0);
+  const reconnectTimerRef = useRef(null);
+  const stabilizeTokenRef = useRef(0);
+  const stabilizeTimerRef = useRef(null);
+
+  const reconnectAttemptsRef = useRef(0);
+  const subscribersRef = useRef(new Map());
 
   // Helper to dispatch inbound frames to registered listeners
   const dispatchToSubscribers = useCallback((type, payload, requestId) => {
@@ -46,15 +65,103 @@ export function WebSocketProvider({ children }) {
     }
   }, []);
 
-  // Connects or closes native WebSocket based on authentication
-  const connect = useCallback(() => {
-    if (!currentUserId) return;
+  // Timer cancellation helpers with pre-clearing token invalidation
+  const clearReconnectTimer = useCallback(() => {
+    reconnectTokenRef.current++;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
 
+  const clearStabilizeTimer = useCallback(() => {
+    stabilizeTokenRef.current++;
+    if (stabilizeTimerRef.current) {
+      clearTimeout(stabilizeTimerRef.current);
+      stabilizeTimerRef.current = null;
+    }
+  }, []);
+
+  // Teardown enforcing local close code whitelist (1000 & 3000 only)
+  const teardownSocket = useCallback((wsInstance, { reason, localCloseCode = 1000, localReasonText = '', observedCloseCode = null } = {}) => {
+    if (wsInstance) {
+      wsInstance.onopen = null;
+      wsInstance.onmessage = null;
+      wsInstance.onclose = null;
+      wsInstance.onerror = null;
+
+      if (wsInstance.readyState === WebSocket.OPEN || wsInstance.readyState === WebSocket.CONNECTING) {
+        const safeCode = localCloseCode === 3000 ? 3000 : 1000;
+        try {
+          wsInstance.close(safeCode, localReasonText || reason || 'Normal Closure');
+        } catch (err) {
+          // Ignored if socket already closing
+        }
+      }
+    }
+    if (wsRef.current === wsInstance) {
+      wsRef.current = null;
+    }
+  }, []);
+
+  // Outbound FIFO Queue Engine
+  const queueEngineRef = useRef(null);
+  if (!queueEngineRef.current) {
+    queueEngineRef.current = createFifoQueueEngine({
+      getCurrentUserId: () => currentUserIdRef.current,
+      isSocketOpen: () => Boolean(wsRef.current && wsRef.current.readyState === WebSocket.OPEN),
+      sendFrame: (frame) => {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify(frame));
+        }
+      },
+      onQueuePauseChange: (paused) => {
+        setIsQueuePaused(paused);
+      },
+      getSessionGen: () => sessionGenRef.current,
+      getConnectionGen: () => connectionGenRef.current,
+    });
+  }
+  const queueEngine = queueEngineRef.current;
+
+  /**
+   * Centralized Authoritative Reconnect Scheduler.
+   */
+  const scheduleReconnect = useCallback((socketSessionGen) => {
+    if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
+      return; // Max retries exhausted, requires manual reconnect or online event
+    }
+
+    const attempt = reconnectAttemptsRef.current++;
+    const base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS * Math.pow(BACKOFF_MULTIPLIER, attempt));
+    const jitter = base * (1 + (Math.random() * 2 - 1) * JITTER_FACTOR);
+    const delay = Math.round(jitter);
+
+    clearReconnectTimer();
+    const token = ++reconnectTokenRef.current;
+    reconnectTimerRef.current = setTimeout(() => {
+      if (token !== reconnectTokenRef.current) return;
+      reconnectTimerRef.current = null;
+      if (socketSessionGen === sessionGenRef.current) {
+        connect();
+      }
+    }, delay);
+  }, [clearReconnectTimer]);
+
+  /**
+   * Connects native WebSocket with generation capture.
+   */
+  const connect = useCallback(() => {
+    if (!currentUserIdRef.current) return;
     if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
       return;
     }
 
+    clearReconnectTimer();
     setConnectionStatus('connecting');
+
+    const socketSessionGen = sessionGenRef.current;
+    const socketConnGen = ++connectionGenRef.current;
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
@@ -63,37 +170,57 @@ export function WebSocketProvider({ children }) {
     wsRef.current = ws;
 
     ws.onopen = () => {
+      // Stale socket check
+      if (socketSessionGen !== sessionGenRef.current || socketConnGen !== connectionGenRef.current) {
+        teardownSocket(ws, { reason: 'STALE_GENERATION_DROPPED', localCloseCode: 1000 });
+        return;
+      }
+
+      const isReconnect = hasConnectedRef.current;
+      hasConnectedRef.current = true;
+
       setConnectionStatus('connected');
+
+      // Sustained connection stabilization (5s resets backoff attempts)
+      clearStabilizeTimer();
+      const token = ++stabilizeTokenRef.current;
+      stabilizeTimerRef.current = setTimeout(() => {
+        if (token !== stabilizeTokenRef.current) return;
+        stabilizeTimerRef.current = null;
+        if (socketSessionGen === sessionGenRef.current && socketConnGen === connectionGenRef.current) {
+          reconnectAttemptsRef.current = 0;
+        }
+      }, STABILIZATION_WINDOW_MS);
+
+      // Dispatch 'reconnected' event ONLY if genuine reconnection
+      if (isReconnect) {
+        dispatchToSubscribers('reconnected', {
+          sessionGen: socketSessionGen,
+          connectionGen: socketConnGen,
+        });
+      }
+
+      // Resume queue processing
+      queueEngine.handleConnect();
     };
 
     ws.onmessage = (event) => {
+      // Receiving socket validity check
+      if (socketSessionGen !== sessionGenRef.current || socketConnGen !== connectionGenRef.current) {
+        return;
+      }
+
       try {
         const data = JSON.parse(event.data);
         if (!data || typeof data !== 'object') return;
-
         const { type, requestId, payload } = data;
 
-        // Correlate ACKs for pending requests
         if (type === 'ack' && requestId) {
-          const entry = pendingRequests.current.get(requestId);
-          if (entry) {
-            clearTimeout(entry.timeoutId);
-            pendingRequests.current.delete(requestId);
-            entry.resolve(payload);
-          }
+          queueEngine.handleAck(requestId, payload);
         } else if (type === 'error' && requestId) {
-          const entry = pendingRequests.current.get(requestId);
-          if (entry) {
-            clearTimeout(entry.timeoutId);
-            pendingRequests.current.delete(requestId);
-            entry.reject({
-              code: payload?.code || 'INTERNAL_ERROR',
-              message: payload?.message || 'WebSocket request rejected by server',
-            });
-          }
+          queueEngine.handleError(requestId, payload);
         }
 
-        // Broadcast to all event subscribers (e.g. receive_message)
         dispatchToSubscribers(type, payload, requestId);
       } catch (err) {
         // Discard unparseable frames
@@ -101,112 +228,170 @@ export function WebSocketProvider({ children }) {
     };
 
     ws.onclose = (event) => {
-      cleanupPendingRequests(`WebSocket disconnected (code: ${event.code})`);
+      if (socketSessionGen !== sessionGenRef.current || socketConnGen !== connectionGenRef.current) {
+        return;
+      }
+
+      teardownSocket(ws, {
+        reason: 'NETWORK_DISCONNECT',
+        observedCloseCode: event.code,
+      });
+
       setConnectionStatus('disconnected');
-      wsRef.current = null;
+
+      // Inform queue of socket drop (pauses active attempt)
+      queueEngine.handleDisconnect();
+
+      scheduleReconnect(socketSessionGen);
     };
 
     ws.onerror = () => {
-      cleanupPendingRequests('WebSocket encountered a network error');
-      setConnectionStatus('disconnected');
+      // Browser invokes onclose immediately following onerror
     };
-  }, [currentUserId, cleanupPendingRequests, dispatchToSubscribers]);
+  }, [clearReconnectTimer, clearStabilizeTimer, teardownSocket, dispatchToSubscribers, scheduleReconnect, queueEngine]);
 
-  const disconnect = useCallback(() => {
-    if (wsRef.current) {
-      wsRef.current.close(1000, 'User logged out');
-      wsRef.current = null;
-    }
-    cleanupPendingRequests('WebSocket connection closed by client');
-    setConnectionStatus('disconnected');
-  }, [cleanupPendingRequests]);
-
-  // Lifecycle bound strictly to currentUserId
+  // Window Online / Offline Handlers
   useEffect(() => {
-    if (currentUserId) {
+    const handleOnline = () => {
+      if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) {
+        reconnectAttemptsRef.current = 0; // Reset exhaustion upon network restoration
+      }
       connect();
-    } else {
-      disconnect();
+    };
+
+    const handleOffline = () => {
+      clearReconnectTimer();
+      if (wsRef.current) {
+        teardownSocket(wsRef.current, { reason: 'NETWORK_DISCONNECT' });
+      }
+      setConnectionStatus('disconnected');
+      queueEngine.handleDisconnect();
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [connect, clearReconnectTimer, teardownSocket, queueEngine]);
+
+  // Account Switch Lifecycle
+  const handleAccountSwitch = useCallback((newUserId) => {
+    sessionGenRef.current++;
+    connectionGenRef.current++;
+    hasConnectedRef.current = false;
+
+    clearReconnectTimer();
+    clearStabilizeTimer();
+
+    // Purge previous account's queue and reject in-flight promises
+    queueEngine.handleAccountSwitch(newUserId);
+
+    if (wsRef.current) {
+      teardownSocket(wsRef.current, {
+        reason: 'ACCOUNT_SWITCH',
+        localCloseCode: 1000,
+        localReasonText: 'Account switched',
+      });
     }
 
+    setConnectionStatus('disconnected');
+    reconnectAttemptsRef.current = 0;
+
+    if (newUserId) {
+      connect();
+    }
+  }, [clearReconnectTimer, clearStabilizeTimer, teardownSocket, connect, queueEngine]);
+
+  // Authenticated user effect
+  useEffect(() => {
+    handleAccountSwitch(currentUserId);
+  }, [currentUserId, handleAccountSwitch]);
+
+  // Provider Unmount Lifecycle (React Strict Mode friendly)
+  useEffect(() => {
     return () => {
+      sessionGenRef.current++;
+      hasConnectedRef.current = false;
+      clearReconnectTimer();
+      clearStabilizeTimer();
       if (wsRef.current) {
-        wsRef.current.close(1000, 'Provider unmounting');
-        wsRef.current = null;
+        teardownSocket(wsRef.current, {
+          reason: 'PROVIDER_UNMOUNT',
+          localCloseCode: 1000,
+          localReasonText: 'Provider unmounting',
+        });
       }
-      cleanupPendingRequests('Component unmounted');
     };
-  }, [currentUserId, connect, disconnect, cleanupPendingRequests]);
+  }, [clearReconnectTimer, clearStabilizeTimer, teardownSocket]);
 
   /**
-   * Sends a direct message frame over the WebSocket.
-   * Correlates response via requestId.
+   * Sends a direct message by enqueuing into the single-lane FIFO queue.
    *
    * @param {Object} params
    * @param {string} params.id - Client-generated message UUID
    * @param {string} params.to - Recipient user UUID
    * @param {string} params.content - Message text
-   * @param {string} [params.requestId] - Client request UUID
+   * @param {Function} [params.onStatusChange] - Status transition callback
    * @returns {Promise<{ event: string, status: string, messageId: string }>}
    */
   const sendDirectMessage = useCallback(
-    ({ id, to, content, requestId }) => {
-      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
-        return Promise.reject({
-          code: 'NOT_CONNECTED',
-          message: 'WebSocket is not connected',
-        });
-      }
-
-      const activeRequestId = requestId || crypto.randomUUID();
-
-      const frame = {
-        type: 'send_message',
-        requestId: activeRequestId,
-        payload: {
-          id,
-          to,
-          content,
-        },
-      };
-
-      return new Promise((resolve, reject) => {
-        const timeoutId = setTimeout(() => {
-          pendingRequests.current.delete(activeRequestId);
-          reject({
-            code: 'TIMEOUT',
-            message: 'Message acknowledgment timed out after 10000ms',
-          });
-        }, 10000);
-
-        pendingRequests.current.set(activeRequestId, {
-          resolve,
-          reject,
-          timeoutId,
-          payload: frame.payload,
-        });
-
-        try {
-          wsRef.current.send(JSON.stringify(frame));
-        } catch (err) {
-          clearTimeout(timeoutId);
-          pendingRequests.current.delete(activeRequestId);
-          reject({
-            code: 'DISCONNECTED',
-            message: 'Failed to write frame to WebSocket',
-          });
-        }
-      });
+    ({ id, to, content, onStatusChange }) => {
+      return queueEngine.enqueue({ id, to, content, onStatusChange });
     },
-    []
+    [queueEngine]
   );
 
   /**
-   * Registers a listener for an incoming WebSocket event type.
+   * QUEUE-014: REST Recovery Queue Reconciliation.
    *
-   * @param {string} eventType - e.g. 'receive_message'
-   * @param {Function} callback - (payload, requestId) => void
-   * @returns {Function} unsubscribe
+   * @param {Array<Object>} confirmedMessages
+   * @returns {number}
+   */
+  const reconcileSettledMessages = useCallback(
+    (confirmedMessages) => {
+      return queueEngine.reconcileSettledMessages(confirmedMessages);
+    },
+    [queueEngine]
+  );
+
+  /**
+   * Manually retries the paused queue head.
+   *
+   * @param {string} [messageId]
+   * @returns {boolean}
+   */
+  const retryHead = useCallback(
+    (messageId) => {
+      return queueEngine.retryHead(messageId);
+    },
+    [queueEngine]
+  );
+
+  /**
+   * Manually discards the paused or unresolved queue head.
+   *
+   * @param {string} [messageId]
+   * @returns {boolean}
+   */
+  const discardHead = useCallback(
+    (messageId) => {
+      return queueEngine.discardHead(messageId);
+    },
+    [queueEngine]
+  );
+
+  /**
+   * Manual reconnect after retry exhaustion.
+   */
+  const manualReconnect = useCallback(() => {
+    reconnectAttemptsRef.current = 0;
+    connect();
+  }, [connect]);
+
+  /**
+   * Registers a listener for an incoming WebSocket event type.
    */
   const subscribe = useCallback((eventType, callback) => {
     if (!subscribersRef.current.has(eventType)) {
@@ -226,9 +411,13 @@ export function WebSocketProvider({ children }) {
   const value = {
     connectionStatus,
     isConnected: connectionStatus === 'connected',
+    isQueuePaused,
     sendDirectMessage,
     subscribe,
-    reconnect: connect,
+    reconnect: manualReconnect,
+    reconcileSettledMessages,
+    retryHead,
+    discardHead,
   };
 
   return <WebSocketContext.Provider value={value}>{children}</WebSocketContext.Provider>;

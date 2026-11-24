@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, Loader2, AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
+import { Check, Loader2, AlertCircle, AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
 import { isRetryableError } from '../../hooks/useDirectMessages';
 
 /**
@@ -9,8 +9,9 @@ import { isRetryableError } from '../../hooks/useDirectMessages';
  * @param {Object} props.message - Normalized message object
  * @param {boolean} props.isOwn - Whether the message was sent by the authenticated user
  * @param {Function} [props.onRetry] - Callback to retry sending an interrupted/failed message
+ * @param {Function} [props.onDiscard] - Callback to discard an interrupted/failed message from the queue
  */
-export default function MessageItem({ message, isOwn, onRetry }) {
+export default function MessageItem({ message, isOwn, onRetry, onDiscard }) {
   const { id, content, createdAt, status, error } = message;
 
   // Format timestamp (e.g. "10:15 AM")
@@ -109,6 +110,18 @@ export default function MessageItem({ message, isOwn, onRetry }) {
           ) : isFailed ? (
             <span className="text-[10px] text-relay-text-muted italic">(Cannot retry)</span>
           ) : null}
+
+          {typeof onDiscard === 'function' && (
+            <button
+              type="button"
+              onClick={() => onDiscard(id)}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-relay-text-muted hover:text-relay-status-error hover:underline transition-colors focus-visible:outline-none ml-1"
+              title="Discard message"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Discard</span>
+            </button>
+          )}
         </div>
       )}
     </div>
