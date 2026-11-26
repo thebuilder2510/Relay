@@ -4,6 +4,8 @@ import { Search, Plus, MessageSquare, Activity, LogOut, AlertCircle, RefreshCw, 
 import { useAuth } from '../hooks/useAuth';
 import { useDirectChats } from '../hooks/useDirectChats';
 import { useGroupChats } from '../hooks/useGroupChats';
+import { usePresence } from '../hooks/usePresence';
+import { useTyping } from '../hooks/useTyping';
 import { compareConversations } from '../context/DirectChatContext';
 import { compareGroups } from '../context/GroupChatContext';
 import { normalizeIsoTimestamp } from '../hooks/useDirectMessages';
@@ -31,7 +33,11 @@ export default function Sidebar({ className = '' }) {
     isLoading: isGroupsLoading,
     error: groupsError,
     refreshGroups,
+    getMemberName,
   } = useGroupChats();
+
+  const { isUserOnline } = usePresence();
+  const { isDirectUserTyping, getGroupTypingUserIds } = useTyping();
 
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -77,6 +83,7 @@ export default function Sidebar({ className = '' }) {
   const sortedDirectChats = useMemo(() => {
     return [...directChats].sort(compareConversations).map((c) => ({
       key: `dm-${c.userId}`,
+      userId: c.userId,
       to: `/dm/${c.userId}`,
       name: c.name,
       snippet: c.lastMessage || (c.isTemporary ? 'Draft' : 'Direct message'),
@@ -89,6 +96,7 @@ export default function Sidebar({ className = '' }) {
   const sortedGroupChats = useMemo(() => {
     return [...groups].sort(compareGroups).map((g) => ({
       key: `group-${g.id}`,
+      id: g.id,
       to: `/group/${g.id}`,
       name: g.name,
       snippet: g.lastMessage || 'Group conversation',
@@ -263,17 +271,34 @@ export default function Sidebar({ className = '' }) {
           </div>
         ) : filteredConversations.length > 0 ? (
           <div>
-            {filteredConversations.map((item) => (
-              <ConversationItem
-                key={item.key}
-                to={item.to}
-                name={item.name}
-                snippet={item.snippet}
-                timestamp={item.timestamp}
-                isOnline={false}
-                isGroup={item.isGroup}
-              />
-            ))}
+            {filteredConversations.map((item) => {
+              const isOnline = !item.isGroup && isUserOnline(item.userId);
+              let displaySnippet = item.snippet;
+
+              if (!item.isGroup && isDirectUserTyping(item.userId)) {
+                displaySnippet = <span className="text-relay-accent italic font-medium">typing...</span>;
+              } else if (item.isGroup) {
+                const typingUserIds = getGroupTypingUserIds(item.id);
+                if (typingUserIds.length === 1) {
+                  const name = getMemberName(item.id, typingUserIds[0]) || `Member (${typingUserIds[0].slice(0, 8)})`;
+                  displaySnippet = <span className="text-relay-accent italic font-medium">{name} is typing...</span>;
+                } else if (typingUserIds.length > 1) {
+                  displaySnippet = <span className="text-relay-accent italic font-medium">{typingUserIds.length} people are typing...</span>;
+                }
+              }
+
+              return (
+                <ConversationItem
+                  key={item.key}
+                  to={item.to}
+                  name={item.name}
+                  snippet={displaySnippet}
+                  timestamp={item.timestamp}
+                  isOnline={isOnline}
+                  isGroup={item.isGroup}
+                />
+              );
+            })}
 
             {/* Pagination Controls */}
             {hasMore && filter !== 'group' && (

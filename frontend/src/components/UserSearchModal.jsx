@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Search, X, Users, AlertCircle, RefreshCw, ChevronRight } from 'lucide-react';
 import { useUserSearch } from '../hooks/useUserSearch';
 import { useDirectChats } from '../hooks/useDirectChats';
+import { usePresence } from '../hooks/usePresence';
 import Avatar from './Avatar';
 import Button from './Button';
 
@@ -18,6 +19,7 @@ import Button from './Button';
 export default function UserSearchModal({ isOpen, onClose }) {
   const navigate = useNavigate();
   const { addDirectChat } = useDirectChats();
+  const { isUserOnline } = usePresence();
   const inputRef = useRef(null);
 
   const {
@@ -188,7 +190,7 @@ export default function UserSearchModal({ isOpen, onClose }) {
                   className="w-full flex items-center justify-between p-2.5 rounded-lg hover:bg-relay-elevated border border-transparent hover:border-relay-border-subtle transition-colors text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-relay-accent group"
                 >
                   <div className="flex items-center gap-3 min-w-0">
-                    <Avatar name={user.name} size="md" />
+                    <Avatar name={user.name} size="md" isOnline={isUserOnline(user.id)} />
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-relay-text-primary truncate group-hover:text-relay-accent transition-colors">
                         {user.name}

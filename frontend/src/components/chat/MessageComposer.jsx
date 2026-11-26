@@ -9,10 +9,18 @@ const MAX_CHAR_COUNT = 4000;
  *
  * @param {Object} props
  * @param {Function} props.onSend - Async callback (content) => Promise<{ ok: boolean, error?: any }>
+ * @param {Function} [props.onTyping] - Keystroke typing callback
+ * @param {Function} [props.onStopTyping] - Stop typing callback
  * @param {boolean} [props.disabled=false]
  * @param {boolean} [props.isConnected=true]
  */
-export default function MessageComposer({ onSend, disabled = false, isConnected = true }) {
+export default function MessageComposer({
+  onSend,
+  onTyping,
+  onStopTyping,
+  disabled = false,
+  isConnected = true,
+}) {
   const [content, setContent] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const textareaRef = useRef(null);
@@ -30,11 +38,31 @@ export default function MessageComposer({ onSend, disabled = false, isConnected 
     }
   }, [content]);
 
+  // Stop typing on unmount
+  useEffect(() => {
+    return () => {
+      if (onStopTyping) {
+        onStopTyping();
+      }
+    };
+  }, [onStopTyping]);
+
+  const handleContentChange = (e) => {
+    const val = e.target.value;
+    setContent(val);
+    if (val.trim().length > 0) {
+      if (onTyping) onTyping();
+    } else {
+      if (onStopTyping) onStopTyping();
+    }
+  };
+
   const handleSubmit = async (e) => {
     if (e) e.preventDefault();
     if (!canSend) return;
 
     const trimmed = content.trim();
+    if (onStopTyping) onStopTyping();
     setIsSubmitting(true);
 
     try {
@@ -76,7 +104,7 @@ export default function MessageComposer({ onSend, disabled = false, isConnected 
             ref={textareaRef}
             rows={1}
             value={content}
-            onChange={(e) => setContent(e.target.value)}
+            onChange={handleContentChange}
             onKeyDown={handleKeyDown}
             disabled={disabled}
             placeholder={isConnected ? 'Type a message... (Enter to send, Shift+Enter for new line)' : 'Type a message... (offline)'}

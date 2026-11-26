@@ -37,6 +37,10 @@ export function WebSocketProvider({ children }) {
   currentUserIdRef.current = currentUserId;
 
   const [connectionStatus, setConnectionStatus] = useState('disconnected'); // 'connecting' | 'connected' | 'disconnected'
+  const [activeConnectionGen, setActiveConnectionGen] = useState(null);
+  const activeConnectionGenRef = useRef(null);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [hasConnected, setHasConnected] = useState(false);
   const [isQueuePaused, setIsQueuePaused] = useState(false);
 
   const wsRef = useRef(null);
@@ -54,12 +58,12 @@ export function WebSocketProvider({ children }) {
   const subscribersRef = useRef(new Map());
 
   // Helper to dispatch inbound frames to registered listeners
-  const dispatchToSubscribers = useCallback((type, payload, requestId) => {
+  const dispatchToSubscribers = useCallback((type, payload, requestId, meta) => {
     const listeners = subscribersRef.current.get(type);
     if (listeners && listeners.size > 0) {
       for (const callback of listeners) {
         try {
-          callback(payload, requestId);
+          callback(payload, requestId, meta);
         } catch (err) {
           console.error(`Error in WebSocket subscriber for [${type}]:`, err);
         }
@@ -104,6 +108,8 @@ export function WebSocketProvider({ children }) {
     if (wsRef.current === wsInstance) {
       wsRef.current = null;
     }
+    activeConnectionGenRef.current = null;
+    setActiveConnectionGen(null);
   }, []);
 
   // Outbound FIFO Queue Engine
@@ -251,6 +257,7 @@ export function WebSocketProvider({ children }) {
     }
 
     const attempt = reconnectAttemptsRef.current++;
+    setReconnectAttempt(reconnectAttemptsRef.current);
     const base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS * Math.pow(BACKOFF_MULTIPLIER, attempt));
     const jitter = base * (1 + (Math.random() * 2 - 1) * JITTER_FACTOR);
     const delay = Math.round(jitter);
@@ -296,6 +303,10 @@ export function WebSocketProvider({ children }) {
 
       const isReconnect = hasConnectedRef.current;
       hasConnectedRef.current = true;
+      setHasConnected(true);
+
+      activeConnectionGenRef.current = socketConnGen;
+      setActiveConnectionGen(socketConnGen);
 
       setConnectionStatus('connected');
 
@@ -307,15 +318,17 @@ export function WebSocketProvider({ children }) {
         stabilizeTimerRef.current = null;
         if (socketSessionGen === sessionGenRef.current && socketConnGen === connectionGenRef.current) {
           reconnectAttemptsRef.current = 0;
+          setReconnectAttempt(0);
         }
       }, STABILIZATION_WINDOW_MS);
 
       // Dispatch 'reconnected' event ONLY if genuine reconnection
       if (isReconnect) {
-        dispatchToSubscribers('reconnected', {
+        const meta = {
           sessionGen: socketSessionGen,
           connectionGen: socketConnGen,
-        });
+        };
+        dispatchToSubscribers('reconnected', meta, null, meta);
         reconcilePendingHeadOnReconnect();
       }
 
@@ -324,8 +337,13 @@ export function WebSocketProvider({ children }) {
     };
 
     ws.onmessage = (event) => {
-      // Receiving socket validity check
-      if (socketSessionGen !== sessionGenRef.current || socketConnGen !== connectionGenRef.current) {
+      // Receiving socket validity check: must belong to the active, open socket
+      if (
+        socketSessionGen !== sessionGenRef.current ||
+        socketConnGen !== activeConnectionGenRef.current ||
+        wsRef.current !== ws ||
+        ws.readyState !== WebSocket.OPEN
+      ) {
         return;
       }
 
@@ -340,7 +358,11 @@ export function WebSocketProvider({ children }) {
           queueEngine.handleError(requestId, payload);
         }
 
-        dispatchToSubscribers(type, payload, requestId);
+        const meta = {
+          sessionGen: socketSessionGen,
+          connectionGen: socketConnGen,
+        };
+        dispatchToSubscribers(type, payload, requestId, meta);
       } catch (err) {
         // Discard unparseable frames
       }
@@ -350,6 +372,9 @@ export function WebSocketProvider({ children }) {
       if (socketSessionGen !== sessionGenRef.current || socketConnGen !== connectionGenRef.current) {
         return;
       }
+
+      activeConnectionGenRef.current = null;
+      setActiveConnectionGen(null);
 
       teardownSocket(ws, {
         reason: 'NETWORK_DISCONNECT',
@@ -400,6 +425,9 @@ export function WebSocketProvider({ children }) {
     sessionGenRef.current++;
     connectionGenRef.current++;
     hasConnectedRef.current = false;
+    setHasConnected(false);
+    activeConnectionGenRef.current = null;
+    setActiveConnectionGen(null);
 
     clearReconnectTimer();
     clearStabilizeTimer();
@@ -417,6 +445,7 @@ export function WebSocketProvider({ children }) {
 
     setConnectionStatus('disconnected');
     reconnectAttemptsRef.current = 0;
+    setReconnectAttempt(0);
 
     if (newUserId) {
       connect();
@@ -432,7 +461,11 @@ export function WebSocketProvider({ children }) {
   useEffect(() => {
     return () => {
       sessionGenRef.current++;
+      connectionGenRef.current++;
       hasConnectedRef.current = false;
+      setHasConnected(false);
+      activeConnectionGenRef.current = null;
+      setActiveConnectionGen(null);
       clearReconnectTimer();
       clearStabilizeTimer();
       if (wsRef.current) {
@@ -566,8 +599,57 @@ export function WebSocketProvider({ children }) {
    */
   const manualReconnect = useCallback(() => {
     reconnectAttemptsRef.current = 0;
+    setReconnectAttempt(0);
     connect();
   }, [connect]);
+
+  /**
+   * Sends a direct typing or stop_typing frame over WebSocket.
+   * Fire-and-forget direct transport: strictly non-queue.
+   *
+   * @param {Object} params
+   * @param {string} params.to - Recipient user UUID
+   * @param {boolean} params.isTyping - true for typing, false for stop_typing
+   */
+  const sendDirectTyping = useCallback(({ to, isTyping }) => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN || !to) {
+      return;
+    }
+    const frame = {
+      type: isTyping ? 'typing' : 'stop_typing',
+      requestId: crypto.randomUUID(),
+      payload: { to },
+    };
+    try {
+      wsRef.current.send(JSON.stringify(frame));
+    } catch (err) {
+      // Fire-and-forget
+    }
+  }, []);
+
+  /**
+   * Sends a group typing or group_stop_typing frame over WebSocket.
+   * Fire-and-forget direct transport: strictly non-queue.
+   *
+   * @param {Object} params
+   * @param {string} params.groupId - Group UUID
+   * @param {boolean} params.isTyping - true for group_typing, false for group_stop_typing
+   */
+  const sendGroupTyping = useCallback(({ groupId, isTyping }) => {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN || !groupId) {
+      return;
+    }
+    const frame = {
+      type: isTyping ? 'group_typing' : 'group_stop_typing',
+      requestId: crypto.randomUUID(),
+      payload: { groupId },
+    };
+    try {
+      wsRef.current.send(JSON.stringify(frame));
+    } catch (err) {
+      // Fire-and-forget
+    }
+  }, []);
 
   /**
    * Registers a listener for an incoming WebSocket event type.
@@ -590,10 +672,17 @@ export function WebSocketProvider({ children }) {
   const value = {
     connectionStatus,
     isConnected: connectionStatus === 'connected',
+    isReconnecting: Boolean(hasConnected && connectionStatus !== 'connected'),
+    connectionGen: activeConnectionGen,
+    reconnectAttempt,
+    maxReconnectAttempts: MAX_RECONNECT_ATTEMPTS,
+    hasConnected,
     isQueuePaused,
     sendDirectMessage,
     sendGroupMessage,
     sendReadReceipts,
+    sendDirectTyping,
+    sendGroupTyping,
     getPendingHead,
     subscribe,
     reconnect: manualReconnect,

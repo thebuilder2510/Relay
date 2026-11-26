@@ -17,6 +17,7 @@ import {
 import { useAuth } from '../hooks/useAuth';
 import { useGroupChats } from '../hooks/useGroupChats';
 import { useUserSearch } from '../hooks/useUserSearch';
+import { usePresence } from '../hooks/usePresence';
 import Avatar from './Avatar';
 import Button from './Button';
 import Input from './Input';
@@ -31,6 +32,7 @@ export default function GroupMembersModal({ isOpen, onClose, groupId }) {
   const navigate = useNavigate();
   const { user } = useAuth();
   const currentUserId = user?.id;
+  const { isUserOnline } = usePresence();
 
   const {
     getGroup,
@@ -298,7 +300,7 @@ export default function GroupMembersModal({ isOpen, onClose, groupId }) {
                       className="flex items-center justify-between p-2 rounded-md bg-relay-surface border border-relay-border text-xs"
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <Avatar name={targetUser.name} size="sm" />
+                        <Avatar name={targetUser.name} size="sm" isOnline={isUserOnline(targetUser.id)} />
                         <span className="font-medium text-relay-text-primary truncate">
                           {targetUser.name}
                         </span>
@@ -353,7 +355,7 @@ export default function GroupMembersModal({ isOpen, onClose, groupId }) {
                 >
                   {/* Member Identity */}
                   <div className="flex items-center gap-3 min-w-0">
-                    <Avatar name={member.name} size="sm" />
+                    <Avatar name={member.name} size="sm" isOnline={isUserOnline(member.userId)} />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-semibold text-relay-text-primary truncate">

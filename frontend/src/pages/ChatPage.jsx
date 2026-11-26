@@ -16,6 +16,8 @@ import { useDirectChats } from '../hooks/useDirectChats';
 import { useDirectMessages } from '../hooks/useDirectMessages';
 import { useGroupChats } from '../hooks/useGroupChats';
 import { useGroupMessages } from '../hooks/useGroupMessages';
+import { usePresence } from '../hooks/usePresence';
+import { useTyping } from '../hooks/useTyping';
 
 export default function ChatPage({ type = 'dm' }) {
   const { userId, groupId } = useParams();
@@ -26,8 +28,17 @@ export default function ChatPage({ type = 'dm' }) {
 
   const { getDirectChat, updateContactActivity } = useDirectChats();
   const { getGroup, getGroupDetails, getMemberName, updateGroupActivity } = useGroupChats();
+  const { isUserOnline } = usePresence();
+  const { isDirectUserTyping, getGroupTypingUserIds, notifyTyping, notifyStopTyping } = useTyping();
 
   const [isMembersModalOpen, setIsMembersModalOpen] = useState(false);
+
+  // Clean up typing on conversation switch or unmount
+  useEffect(() => {
+    return () => {
+      notifyStopTyping({ isGroup, targetId: isGroup ? groupId : userId });
+    };
+  }, [userId, groupId, isGroup, notifyStopTyping]);
 
   // Load group details in background to populate member name cache
   useEffect(() => {
@@ -64,6 +75,31 @@ export default function ChatPage({ type = 'dm' }) {
     discardMessage,
     isConnected,
   } = isGroup ? gm : dm;
+
+  // Real-time presence & typing calculations
+  const isOnline = !isGroup && userId ? isUserOnline(userId) : false;
+  const isDirectTyping = !isGroup && userId ? isDirectUserTyping(userId) : false;
+  const groupTypingUserIds = isGroup && groupId ? getGroupTypingUserIds(groupId) : [];
+  const isGroupTyping = groupTypingUserIds.length > 0;
+  const isPeerTyping = isGroup ? isGroupTyping : isDirectTyping;
+
+  let typingLabel = '';
+  if (isDirectTyping) {
+    typingLabel = `${displayName} is typing...`;
+  } else if (isGroupTyping) {
+    if (groupTypingUserIds.length === 1) {
+      const name = getMemberName(groupId, groupTypingUserIds[0]) || `Member (${groupTypingUserIds[0].slice(0, 8)})`;
+      typingLabel = `${name} is typing...`;
+    } else if (groupTypingUserIds.length === 2) {
+      const name1 = getMemberName(groupId, groupTypingUserIds[0]) || `Member (${groupTypingUserIds[0].slice(0, 8)})`;
+      const name2 = getMemberName(groupId, groupTypingUserIds[1]) || `Member (${groupTypingUserIds[1].slice(0, 8)})`;
+      typingLabel = `${name1} and ${name2} are typing...`;
+    } else {
+      const name1 = getMemberName(groupId, groupTypingUserIds[0]) || `Member (${groupTypingUserIds[0].slice(0, 8)})`;
+      const name2 = getMemberName(groupId, groupTypingUserIds[1]) || `Member (${groupTypingUserIds[1].slice(0, 8)})`;
+      typingLabel = `${name1}, ${name2}, and ${groupTypingUserIds.length - 2} others are typing...`;
+    }
+  }
 
   // Scroll Anchoring refs
   const scrollContainerRef = useRef(null);
@@ -196,7 +232,7 @@ export default function ChatPage({ type = 'dm' }) {
           <Avatar
             name={displayName}
             isGroup={isGroup}
-            isOnline={false}
+            isOnline={isOnline}
             size="md"
           />
 
@@ -206,11 +242,24 @@ export default function ChatPage({ type = 'dm' }) {
             </h2>
             <div className="flex items-center gap-2 text-xs">
               {isGroup ? (
-                <span className="text-relay-text-muted">
-                  {group?.role ? `${group.role.toLowerCase()} • Group conversation` : 'Group conversation'}
+                isGroupTyping ? (
+                  <span className="text-relay-accent font-medium animate-pulse truncate max-w-[220px]">
+                    {typingLabel}
+                  </span>
+                ) : (
+                  <span className="text-relay-text-muted">
+                    {group?.role ? `${group.role.toLowerCase()} • Group conversation` : 'Group conversation'}
+                  </span>
+                )
+              ) : isDirectTyping ? (
+                <span className="text-relay-accent font-medium animate-pulse">typing...</span>
+              ) : isOnline ? (
+                <span className="text-relay-status-online flex items-center gap-1 font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-relay-status-online inline-block" />
+                  Online
                 </span>
               ) : (
-                <span className="text-relay-text-muted">Direct message</span>
+                <span className="text-relay-text-muted">Offline</span>
               )}
             </div>
           </div>
@@ -327,9 +376,23 @@ export default function ChatPage({ type = 'dm' }) {
         )}
       </div>
 
+      {/* Active Typing Indicator Bar */}
+      {isPeerTyping && (
+        <div className="px-4 py-1.5 flex items-center gap-2 text-xs text-relay-accent bg-relay-surface border-t border-relay-border shrink-0">
+          <div className="flex gap-1 items-center">
+            <span className="w-1.5 h-1.5 rounded-full bg-relay-accent animate-bounce" style={{ animationDelay: '0ms' }} />
+            <span className="w-1.5 h-1.5 rounded-full bg-relay-accent animate-bounce" style={{ animationDelay: '150ms' }} />
+            <span className="w-1.5 h-1.5 rounded-full bg-relay-accent animate-bounce" style={{ animationDelay: '300ms' }} />
+          </div>
+          <span className="text-[11px] font-medium italic">{typingLabel}</span>
+        </div>
+      )}
+
       {/* Interactive Message Composer */}
       <MessageComposer
         onSend={handleSend}
+        onTyping={() => notifyTyping({ isGroup, targetId: isGroup ? groupId : userId })}
+        onStopTyping={() => notifyStopTyping({ isGroup, targetId: isGroup ? groupId : userId })}
         disabled={isLoading}
         isConnected={isConnected}
       />

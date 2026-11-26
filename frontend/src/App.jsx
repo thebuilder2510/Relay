@@ -2,6 +2,8 @@ import React from 'react';
 import { Routes, Route } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { WebSocketProvider } from './context/WebSocketContext';
+import { PresenceProvider } from './context/PresenceContext';
+import { TypingProvider } from './context/TypingContext';
 import { DirectChatProvider } from './context/DirectChatContext';
 import { GroupChatProvider } from './context/GroupChatContext';
 import { ProtectedRoute, PublicOnlyRoute } from './components/ProtectedRoute';
@@ -60,11 +62,15 @@ export default function App() {
             path="/"
             element={
               <WebSocketProvider>
-                <DirectChatProvider>
-                  <GroupChatProvider>
-                    <AppLayout />
-                  </GroupChatProvider>
-                </DirectChatProvider>
+                <PresenceProvider>
+                  <TypingProvider>
+                    <DirectChatProvider>
+                      <GroupChatProvider>
+                        <AppLayout />
+                      </GroupChatProvider>
+                    </DirectChatProvider>
+                  </TypingProvider>
+                </PresenceProvider>
               </WebSocketProvider>
             }
           >
