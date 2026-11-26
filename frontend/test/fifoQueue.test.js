@@ -468,4 +468,281 @@ describe('FE-006 Outbound FIFO Queue & REST Reconciliation', () => {
     await promise;
     assert.equal(engine.outboundQueue.length, 0);
   });
+
+  test('Scenario 11: Normal ACK settles group message at queue head', async () => {
+    let statusHistory = [];
+    const promise = engine.enqueueGroupMessage({
+      id: 'grp-msg-001',
+      groupId: 'group-engineering',
+      content: 'Hello Engineers',
+      onStatusChange: (status, err) => statusHistory.push({ status, err }),
+    });
+
+    assert.equal(engine.outboundQueue.length, 1);
+    assert.equal(sentFrames.length, 1);
+    const sentFrame = sentFrames[0];
+    assert.equal(sentFrame.type, 'send_group_message');
+    assert.equal(sentFrame.payload.id, 'grp-msg-001');
+    assert.equal(sentFrame.payload.groupId, 'group-engineering');
+    assert.equal(typeof sentFrame.requestId, 'string');
+
+    // Simulate incoming server ACK for group message
+    engine.handleAck(sentFrame.requestId, {
+      event: 'send_group_message',
+      status: 'accepted',
+      messageId: 'grp-msg-001',
+    });
+
+    const result = await promise;
+    assert.equal(result.status, 'accepted');
+    assert.equal(result.messageId, 'grp-msg-001');
+    assert.equal(engine.outboundQueue.length, 0);
+    assert.equal(engine.pendingRequests.size, 0);
+    assert.ok(statusHistory.some((s) => s.status === 'sent'));
+  });
+
+  test('Scenario 12: Lost group ACK followed by successful group REST recovery settles queue head', async () => {
+    const promise = engine.enqueueGroupMessage({
+      id: 'grp-msg-002',
+      groupId: 'group-design',
+      content: 'Lost group ACK',
+    });
+
+    assert.equal(engine.outboundQueue.length, 1);
+    assert.equal(sentFrames.length, 1);
+
+    // Group message returned by backend toGroupMessageDto
+    const confirmedGroupHistory = [
+      {
+        id: 'grp-msg-002',
+        groupId: 'group-design',
+        senderId: 'user-alice',
+        content: 'Lost group ACK',
+        createdAt: '2026-11-26T10:00:00.000Z',
+      },
+    ];
+
+    const settledCount = engine.reconcileSettledMessages(confirmedGroupHistory);
+    assert.equal(settledCount, 1, 'Group REST reconciliation must report 1 message settled');
+
+    const result = await promise;
+    assert.equal(result.event, 'send_group_message');
+    assert.equal(result.status, 'accepted');
+    assert.equal(result.messageId, 'grp-msg-002');
+    assert.equal(engine.outboundQueue.length, 0);
+  });
+
+  test('Scenario 13: Direct and group messages interleave in single-lane FIFO queue order without blocking', async () => {
+    const directPromise = engine.enqueue({
+      id: 'msg-direct-1',
+      to: 'user-bob',
+      content: 'Direct to Bob',
+    });
+
+    const groupPromise = engine.enqueueGroupMessage({
+      id: 'msg-group-1',
+      groupId: 'group-general',
+      content: 'Group to General',
+    });
+
+    assert.equal(engine.outboundQueue.length, 2);
+    // Strict HoL blocking: only direct-1 was transmitted
+    assert.equal(sentFrames.length, 1);
+    assert.equal(sentFrames[0].payload.id, 'msg-direct-1');
+
+    // Settle head item (direct message)
+    engine.handleAck(sentFrames[0].requestId, {
+      event: 'send_message',
+      status: 'accepted',
+      messageId: 'msg-direct-1',
+    });
+    await directPromise;
+
+    // Head-of-line unblocks: group message is now automatically transmitted
+    assert.equal(sentFrames.length, 2);
+    assert.equal(sentFrames[1].type, 'send_group_message');
+    assert.equal(sentFrames[1].payload.id, 'msg-group-1');
+
+    // Settle group message
+    engine.handleAck(sentFrames[1].requestId, {
+      event: 'send_group_message',
+      status: 'accepted',
+      messageId: 'msg-group-1',
+    });
+    await groupPromise;
+
+    assert.equal(engine.outboundQueue.length, 0);
+  });
+
+  test('Scenario 14: Cross-target isolation: group message from different groupId does not reconcile queue head', async () => {
+    const promise = engine.enqueueGroupMessage({
+      id: 'grp-msg-014',
+      groupId: 'group-engineering',
+      content: 'Confidential engineering message',
+    });
+
+    assert.equal(engine.outboundQueue.length, 1);
+
+    // Mismatched Group ID (from group-marketing)
+    const diffGroup = engine.reconcileSettledMessages([
+      { id: 'grp-msg-014', senderId: 'user-alice', groupId: 'group-marketing' },
+    ]);
+    assert.equal(diffGroup, 0);
+    assert.equal(engine.outboundQueue.length, 1);
+
+    // Direct message with same ID cannot settle group head
+    const diffTargetType = engine.reconcileSettledMessages([
+      { id: 'grp-msg-014', senderId: 'user-alice', receiverId: 'user-bob' },
+    ]);
+    assert.equal(diffTargetType, 0);
+    assert.equal(engine.outboundQueue.length, 1);
+
+    // Exact group match settles
+    const exactMatch = engine.reconcileSettledMessages([
+      { id: 'grp-msg-014', senderId: 'user-alice', groupId: 'group-engineering' },
+    ]);
+    assert.equal(exactMatch, 1);
+
+    await promise;
+    assert.equal(engine.outboundQueue.length, 0);
+  });
+
+  test('Scenario 15: getPendingHead accurately returns snapshot of un-settled queue head', async () => {
+    assert.equal(engine.getPendingHead(), null);
+
+    const promise = engine.enqueueGroupMessage({
+      id: 'grp-head-test',
+      groupId: 'group-leadership',
+      content: 'Leadership announcement',
+    });
+
+    const headSnapshot = engine.getPendingHead();
+    assert.ok(headSnapshot);
+    assert.equal(headSnapshot.messageId, 'grp-head-test');
+    assert.equal(headSnapshot.type, 'send_group_message');
+    assert.equal(headSnapshot.payload.groupId, 'group-leadership');
+    assert.equal(headSnapshot.isSettled, false);
+
+    engine.handleAck(sentFrames[0].requestId, {
+      event: 'send_group_message',
+      status: 'accepted',
+      messageId: 'grp-head-test',
+    });
+    await promise;
+
+    assert.equal(engine.getPendingHead(), null);
+  });
+
+  test('Scenario 16: Concurrency guard: retryHead() is blocked while isReconciling is true', async () => {
+    engine.enqueue({
+      id: 'msg-concurrency-1',
+      to: 'user-bob',
+      content: 'Testing retry concurrency',
+    });
+
+    // Simulate timeout / disconnect interruption
+    engine.handleDisconnect();
+    assert.equal(engine.outboundQueue[0].isPaused, true);
+
+    // Active recovery starts
+    engine.setIsReconciling(true);
+    assert.equal(engine.getIsReconciling(), true);
+
+    // Manual retry must be blocked / rejected while recovery is in flight
+    const retryResult = engine.retryHead('msg-concurrency-1');
+    assert.equal(retryResult, false, 'retryHead must return false during active recovery');
+    assert.equal(engine.outboundQueue[0].isPaused, true);
+
+    // Recovery finishes
+    engine.setIsReconciling(false);
+    assert.equal(engine.getIsReconciling(), false);
+
+    // Manual retry is now permitted
+    const retryAllowed = engine.retryHead('msg-concurrency-1');
+    assert.equal(retryAllowed, true, 'retryHead must succeed after recovery completes');
+    assert.equal(engine.outboundQueue[0].isPaused, false);
+  });
+
+  test('Scenario 17: ProcessQueue cannot transmit while isReconciling is true', async () => {
+    // Start with recovery flag active before enqueuing
+    engine.setIsReconciling(true);
+
+    engine.enqueue({
+      id: 'msg-concurrency-2',
+      to: 'user-bob',
+      content: 'Testing transmit guard',
+    });
+
+    assert.equal(sentFrames.length, 0, 'processQueue must not transmit when isReconciling is true');
+
+    // Reset recovery flag
+    engine.setIsReconciling(false);
+    engine.processQueue();
+    assert.equal(sentFrames.length, 1, 'processQueue transmits once isReconciling is cleared');
+  });
+
+  test('Scenario 18: Disconnect and account switch reset isReconciling to false', async () => {
+    engine.setIsReconciling(true);
+    assert.equal(engine.getIsReconciling(), true);
+
+    engine.handleDisconnect();
+    assert.equal(engine.getIsReconciling(), false, 'handleDisconnect must reset isReconciling');
+
+    engine.setIsReconciling(true);
+    assert.equal(engine.getIsReconciling(), true);
+
+    engine.handleAccountSwitch('user-new');
+    assert.equal(engine.getIsReconciling(), false, 'handleAccountSwitch must reset isReconciling');
+  });
+
+  test('Scenario 19: markHeadInterrupted sets paused state and notifies status changes with NOT_FOUND and INCONCLUSIVE', async () => {
+    let statusLog = [];
+    engine.enqueue({
+      id: 'msg-interrupted-test',
+      to: 'user-bob',
+      content: 'Test classification',
+      onStatusChange: (status, err) => statusLog.push({ status, err }),
+    });
+
+    // Mark NOT_FOUND
+    engine.markHeadInterrupted('NOT_FOUND', 'Not found in history');
+    assert.equal(engine.outboundQueue[0].isPaused, true);
+    assert.equal(engine.getIsQueuePaused(), true);
+    assert.equal(statusLog.at(-1)?.status, 'interrupted');
+    assert.equal(statusLog.at(-1)?.err?.code, 'NOT_FOUND');
+
+    // Mark INCONCLUSIVE
+    engine.markHeadInterrupted('INCONCLUSIVE', 'Delivery unconfirmed');
+    assert.equal(statusLog.at(-1)?.status, 'interrupted');
+    assert.equal(statusLog.at(-1)?.err?.code, 'INCONCLUSIVE');
+  });
+
+  test('Scenario 20: Message UUID is strictly preserved across manual retry attempts', async () => {
+    const originalMessageId = '550e8400-e29b-41d4-a716-446655440000';
+    engine.enqueue({
+      id: originalMessageId,
+      to: 'user-bob',
+      content: 'Preserve UUID across retries',
+    });
+
+    const firstRequestId = sentFrames[0].requestId;
+    assert.equal(sentFrames[0].payload.id, originalMessageId);
+
+    // Simulate timeout
+    engine.handleDisconnect();
+    assert.equal(engine.outboundQueue[0].isPaused, true);
+
+    // Manual retry
+    sentFrames.length = 0;
+    const retrySuccess = engine.retryHead(originalMessageId);
+    assert.equal(retrySuccess, true);
+
+    assert.equal(sentFrames.length, 1);
+    const secondRequestId = sentFrames[0].requestId;
+    // Protocol request ID changes for new WebSocket frame attempt
+    assert.notEqual(secondRequestId, firstRequestId);
+    // Logical message UUID remains exactly identical
+    assert.equal(sentFrames[0].payload.id, originalMessageId);
+    assert.equal(engine.outboundQueue[0].messageId, originalMessageId);
+  });
 });

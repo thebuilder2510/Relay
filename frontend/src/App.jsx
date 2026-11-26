@@ -3,6 +3,7 @@ import { Routes, Route } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { WebSocketProvider } from './context/WebSocketContext';
 import { DirectChatProvider } from './context/DirectChatContext';
+import { GroupChatProvider } from './context/GroupChatContext';
 import { ProtectedRoute, PublicOnlyRoute } from './components/ProtectedRoute';
 import AppLayout from './layout/AppLayout';
 import EmptyChatPage from './pages/EmptyChatPage';
@@ -60,7 +61,9 @@ export default function App() {
             element={
               <WebSocketProvider>
                 <DirectChatProvider>
-                  <AppLayout />
+                  <GroupChatProvider>
+                    <AppLayout />
+                  </GroupChatProvider>
                 </DirectChatProvider>
               </WebSocketProvider>
             }

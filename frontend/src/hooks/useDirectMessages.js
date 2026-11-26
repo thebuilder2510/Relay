@@ -118,14 +118,17 @@ export function mergeMessage(existing, incoming) {
     targetError = incoming.error !== undefined ? incoming.error : (candidateStatus === 'sent' ? null : existing.error);
   }
 
+  const mergedDeliveredAt = incoming.deliveredAt !== undefined ? incoming.deliveredAt : existing.deliveredAt;
+  const mergedReadAt = incoming.readAt !== undefined ? incoming.readAt : existing.readAt;
+
   return {
     id: incoming.id || existing.id,
     senderId: incoming.senderId ?? incoming.from ?? existing.senderId,
     recipientId: incoming.recipientId ?? incoming.receiverId ?? incoming.to ?? existing.recipientId,
     content: incoming.content ?? existing.content,
     createdAt: incoming.createdAt ?? existing.createdAt,
-    deliveredAt: incoming.deliveredAt !== undefined ? incoming.deliveredAt : existing.deliveredAt,
-    readAt: incoming.readAt !== undefined ? incoming.readAt : existing.readAt,
+    deliveredAt: mergedReadAt && !mergedDeliveredAt ? mergedReadAt : mergedDeliveredAt,
+    readAt: mergedReadAt,
     status: targetStatus,
     error: targetStatus === 'sent' ? null : targetError,
     requestId: targetStatus === 'sent' ? undefined : (incoming.requestId ?? existing.requestId),
@@ -163,6 +166,7 @@ export function useDirectMessages(activeUserId) {
   const {
     isConnected,
     sendDirectMessage,
+    sendReadReceipts,
     subscribe,
     reconcileSettledMessages,
     retryHead,
@@ -179,6 +183,11 @@ export function useDirectMessages(activeUserId) {
 
   const conversationGenRef = useRef(0);
   const abortControllerRef = useRef(null);
+
+  // 3-state read receipt tracking
+  const confirmedReadIdsRef = useRef(new Set());
+  const inFlightIdsRef = useRef(new Set());
+  const inFlightRequestsRef = useRef(new Map()); // requestId -> Array<messageId>
 
   /**
    * Loads initial message history when activeUserId changes.
@@ -200,6 +209,11 @@ export function useDirectMessages(activeUserId) {
     setError(null);
     setLoadEarlierError(null);
 
+    // Reset read receipt tracking for new active conversation
+    confirmedReadIdsRef.current = new Set();
+    inFlightIdsRef.current = new Set();
+    inFlightRequestsRef.current = new Map();
+
     if (!activeUserId || !currentUserId || activeUserId === currentUserId) {
       setIsLoading(false);
       return;
@@ -219,6 +233,12 @@ export function useDirectMessages(activeUserId) {
         }
 
         const rawList = data?.messages || [];
+        rawList.forEach((m) => {
+          if (m.readAt) {
+            confirmedReadIdsRef.current.add(m.id);
+          }
+        });
+
         const normalizedList = rawList.map((m) => ({
           id: m.id,
           senderId: m.senderId,
@@ -277,6 +297,11 @@ export function useDirectMessages(activeUserId) {
       }
 
       const rawList = data?.messages || [];
+      rawList.forEach((m) => {
+        if (m.readAt) {
+          confirmedReadIdsRef.current.add(m.id);
+        }
+      });
       const normalizedList = rawList.map((m) => ({
         id: m.id,
         senderId: m.senderId,
@@ -351,6 +376,11 @@ export function useDirectMessages(activeUserId) {
         if (currentGen !== conversationGenRef.current) return;
 
         const rawList = data?.messages || [];
+        rawList.forEach((m) => {
+          if (m.readAt) {
+            confirmedReadIdsRef.current.add(m.id);
+          }
+        });
         const normalizedList = rawList.map((m) => ({
           id: m.id,
           senderId: m.senderId,
@@ -375,6 +405,120 @@ export function useDirectMessages(activeUserId) {
 
     return unsubscribe;
   }, [subscribe, activeUserId, currentUserId, reconcileSettledMessages]);
+
+  /**
+   * Subscribes to live receipt updates (delivered_messages and read_messages)
+   * and read receipt ACKs.
+   */
+  useEffect(() => {
+    if (!subscribe) return;
+
+    const unsubscribeDelivered = subscribe('delivered_messages', (payload) => {
+      if (!payload || !Array.isArray(payload.messageIds) || payload.messageIds.length === 0) return;
+      const idSet = new Set(payload.messageIds);
+      const now = new Date().toISOString();
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (idSet.has(m.id)) {
+            return mergeMessage(m, {
+              deliveredAt: m.deliveredAt || now,
+            });
+          }
+          return m;
+        })
+      );
+    });
+
+    const unsubscribeRead = subscribe('read_messages', (payload) => {
+      if (!payload || !Array.isArray(payload.messageIds) || payload.messageIds.length === 0) return;
+      const idSet = new Set(payload.messageIds);
+      const now = new Date().toISOString();
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (idSet.has(m.id)) {
+            return mergeMessage(m, {
+              readAt: m.readAt || now,
+              deliveredAt: m.deliveredAt || m.readAt || now,
+            });
+          }
+          return m;
+        })
+      );
+    });
+
+    const unsubscribeAck = subscribe('ack', (payload, requestId) => {
+      if (payload?.event === 'read_messages') {
+        if (requestId && inFlightRequestsRef.current.has(requestId)) {
+          const batch = inFlightRequestsRef.current.get(requestId);
+          batch.forEach((id) => {
+            confirmedReadIdsRef.current.add(id);
+            inFlightIdsRef.current.delete(id);
+          });
+          inFlightRequestsRef.current.delete(requestId);
+        }
+        if (Array.isArray(payload.messageIds)) {
+          payload.messageIds.forEach((id) => {
+            confirmedReadIdsRef.current.add(id);
+            inFlightIdsRef.current.delete(id);
+          });
+        }
+      }
+    });
+
+    const unsubscribeReconnected = subscribe('reconnected', () => {
+      // Clear in-flight trackers so unconfirmed read receipts can retry
+      inFlightIdsRef.current.clear();
+      inFlightRequestsRef.current.clear();
+    });
+
+    return () => {
+      unsubscribeDelivered();
+      unsubscribeRead();
+      unsubscribeAck();
+      unsubscribeReconnected();
+    };
+  }, [subscribe]);
+
+  /**
+   * Outbound read receipt emission:
+   * When conversation is active with peerUserId, dispatches read_messages
+   * for unread messages sent by peer to current user.
+   */
+  useEffect(() => {
+    if (!isConnected || !activeUserId || !currentUserId || activeUserId === currentUserId) {
+      return;
+    }
+
+    const unreadFromPeer = messages.filter(
+      (m) =>
+        m &&
+        m.senderId === activeUserId &&
+        (m.recipientId || m.receiverId) === currentUserId &&
+        m.readAt === null &&
+        !confirmedReadIdsRef.current.has(m.id) &&
+        !inFlightIdsRef.current.has(m.id)
+    );
+
+    if (unreadFromPeer.length === 0) return;
+
+    const READ_IDS_MAX = 100;
+    for (let i = 0; i < unreadFromPeer.length; i += READ_IDS_MAX) {
+      const slice = unreadFromPeer.slice(i, i + READ_IDS_MAX);
+      const messageIds = slice.map((m) => m.id);
+
+      messageIds.forEach((id) => inFlightIdsRef.current.add(id));
+      const reqId = sendReadReceipts?.({
+        to: activeUserId,
+        messageIds,
+      });
+
+      if (reqId) {
+        inFlightRequestsRef.current.set(reqId, messageIds);
+      } else {
+        messageIds.forEach((id) => inFlightIdsRef.current.delete(id));
+      }
+    }
+  }, [messages, isConnected, activeUserId, currentUserId, sendReadReceipts]);
 
   /**
    * Sends an outgoing direct message with optimistic local rendering.

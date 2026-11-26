@@ -4,6 +4,8 @@ import {
   createFifoQueueEngine,
   NON_RETRYABLE_ERRORS,
 } from './fifoQueueEngine';
+import { groupsApi } from '../api/groups';
+import { messagesApi } from '../api/messages';
 
 export const WebSocketContext = createContext(null);
 export { NON_RETRYABLE_ERRORS };
@@ -125,6 +127,122 @@ export function WebSocketProvider({ children }) {
   const queueEngine = queueEngineRef.current;
 
   /**
+   * Autonomous background recovery for interrupted queue head upon reconnect.
+   * Traverses keyset-paginated REST history (up to bounded budget) to search for the pending head.
+   * Classifies absence as NOT_FOUND or INCONCLUSIVE without client/server timestamp comparisons.
+   */
+  const reconcilePendingHeadOnReconnect = useCallback(async () => {
+    const head = queueEngine.getPendingHead();
+    if (!head || !head.isPaused) return;
+
+    const isGroup = head.type === 'send_group_message';
+    const targetId = isGroup ? head.payload?.groupId : head.payload?.to;
+    if (!targetId) return;
+
+    const startSessionGen = sessionGenRef.current;
+    const startConnGen = connectionGenRef.current;
+    const startUserId = currentUserIdRef.current;
+
+    queueEngine.setIsReconciling(true);
+
+    try {
+      const MAX_PAGES = 5;
+      let page = 0;
+      let cursor = null;
+      let found = false;
+      let exhausted = false;
+
+      while (page < MAX_PAGES) {
+        if (
+          startSessionGen !== sessionGenRef.current ||
+          startConnGen !== connectionGenRef.current ||
+          startUserId !== currentUserIdRef.current
+        ) {
+          return;
+        }
+
+        let res;
+        try {
+          if (isGroup) {
+            res = await groupsApi.getGroupMessages({
+              groupId: targetId,
+              limit: 50,
+              before: cursor,
+            });
+          } else {
+            res = await messagesApi.getDirectMessages({
+              userId: targetId,
+              limit: 50,
+              before: cursor,
+            });
+          }
+        } catch (fetchErr) {
+          // Network or server error during history fetch; leave queue paused
+          return;
+        }
+
+        if (
+          startSessionGen !== sessionGenRef.current ||
+          startConnGen !== connectionGenRef.current ||
+          startUserId !== currentUserIdRef.current
+        ) {
+          return;
+        }
+
+        const messages = res?.messages || [];
+        const settledCount = queueEngine.reconcileSettledMessages(messages);
+        if (settledCount > 0) {
+          found = true;
+          break;
+        }
+
+        const pageInfo = res?.page;
+        if (!pageInfo?.hasMore || !pageInfo?.nextBefore) {
+          exhausted = true;
+          break;
+        }
+
+        cursor = pageInfo.nextBefore;
+        page++;
+      }
+
+      if (!found) {
+        if (
+          startSessionGen !== sessionGenRef.current ||
+          startConnGen !== connectionGenRef.current ||
+          startUserId !== currentUserIdRef.current
+        ) {
+          return;
+        }
+
+        const currentHead = queueEngine.getPendingHead();
+        if (currentHead && currentHead.messageId === head.messageId) {
+          if (exhausted) {
+            queueEngine.markHeadInterrupted(
+              'NOT_FOUND',
+              'Message not found in server history after reconnect. Manual retry required.'
+            );
+          } else {
+            queueEngine.markHeadInterrupted(
+              'INCONCLUSIVE',
+              'Delivery unconfirmed after reconnect. Please retry or discard.'
+            );
+          }
+        }
+      }
+    } finally {
+      if (
+        startSessionGen === sessionGenRef.current &&
+        startConnGen === connectionGenRef.current &&
+        startUserId === currentUserIdRef.current
+      ) {
+        queueEngine.setIsReconciling(false);
+        queueEngine.processQueue();
+      }
+    }
+  }, [queueEngine]);
+
+  /**
    * Centralized Authoritative Reconnect Scheduler.
    */
   const scheduleReconnect = useCallback((socketSessionGen) => {
@@ -198,6 +316,7 @@ export function WebSocketProvider({ children }) {
           sessionGen: socketSessionGen,
           connectionGen: socketConnGen,
         });
+        reconcilePendingHeadOnReconnect();
       }
 
       // Resume queue processing
@@ -248,7 +367,7 @@ export function WebSocketProvider({ children }) {
     ws.onerror = () => {
       // Browser invokes onclose immediately following onerror
     };
-  }, [clearReconnectTimer, clearStabilizeTimer, teardownSocket, dispatchToSubscribers, scheduleReconnect, queueEngine]);
+  }, [clearReconnectTimer, clearStabilizeTimer, teardownSocket, dispatchToSubscribers, scheduleReconnect, queueEngine, reconcilePendingHeadOnReconnect]);
 
   // Window Online / Offline Handlers
   useEffect(() => {
@@ -344,6 +463,66 @@ export function WebSocketProvider({ children }) {
   );
 
   /**
+   * Sends a group message by enqueuing into the shared single-lane FIFO queue.
+   *
+   * @param {Object} params
+   * @param {string} params.id - Client-generated message UUID
+   * @param {string} params.groupId - Target group UUID
+   * @param {string} params.content - Message text
+   * @param {Function} [params.onStatusChange] - Status transition callback
+   * @returns {Promise<{ event: string, status: string, messageId: string }>}
+   */
+  const sendGroupMessage = useCallback(
+    ({ id, groupId, content, onStatusChange }) => {
+      return queueEngine.enqueueGroupMessage({ id, groupId, content, onStatusChange });
+    },
+    [queueEngine]
+  );
+
+  /**
+   * Sends a read_messages frame over WebSocket for direct messaging read receipts.
+   * Non-queue metadata frame (does not block FIFO queue).
+   *
+   * @param {Object} params
+   * @param {string} params.to - Original sender UUID
+   * @param {Array<string>} params.messageIds - Message UUIDs to mark read (<= 100)
+   * @returns {string|null} Request UUID if sent, null otherwise
+   */
+  const sendReadReceipts = useCallback(
+    ({ to, messageIds }) => {
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        return null;
+      }
+      if (!to || !Array.isArray(messageIds) || messageIds.length === 0) {
+        return null;
+      }
+      const requestId = crypto.randomUUID();
+      const frame = {
+        type: 'read_messages',
+        requestId,
+        payload: {
+          to,
+          messageIds,
+        },
+      };
+      try {
+        wsRef.current.send(JSON.stringify(frame));
+        return requestId;
+      } catch (err) {
+        return null;
+      }
+    },
+    []
+  );
+
+  /**
+   * Exposes pending queue head for inspection.
+   */
+  const getPendingHead = useCallback(() => {
+    return queueEngine.getPendingHead();
+  }, [queueEngine]);
+
+  /**
    * QUEUE-014: REST Recovery Queue Reconciliation.
    *
    * @param {Array<Object>} confirmedMessages
@@ -413,6 +592,9 @@ export function WebSocketProvider({ children }) {
     isConnected: connectionStatus === 'connected',
     isQueuePaused,
     sendDirectMessage,
+    sendGroupMessage,
+    sendReadReceipts,
+    getPendingHead,
     subscribe,
     reconnect: manualReconnect,
     reconcileSettledMessages,

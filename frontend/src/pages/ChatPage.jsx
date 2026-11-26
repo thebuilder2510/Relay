@@ -1,43 +1,56 @@
-import React, { useRef, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import {
   ChevronLeft,
-  MoreVertical,
-  Paperclip,
-  Send,
-  Lock,
-  MessageSquare,
+  Users,
   Loader2,
   AlertCircle,
   ArrowUp,
 } from 'lucide-react';
 import Avatar from '../components/Avatar';
-import Button from '../components/Button';
 import MessageItem from '../components/chat/MessageItem';
 import MessageComposer from '../components/chat/MessageComposer';
+import GroupMembersModal from '../components/GroupMembersModal';
 import { useAuth } from '../hooks/useAuth';
 import { useDirectChats } from '../hooks/useDirectChats';
 import { useDirectMessages } from '../hooks/useDirectMessages';
+import { useGroupChats } from '../hooks/useGroupChats';
+import { useGroupMessages } from '../hooks/useGroupMessages';
 
 export default function ChatPage({ type = 'dm' }) {
   const { userId, groupId } = useParams();
   const { user } = useAuth();
   const currentUserId = user?.id;
 
-  const { getDirectChat, updateContactActivity } = useDirectChats();
   const isGroup = type === 'group' || Boolean(groupId);
 
-  const contact = !isGroup && userId ? getDirectChat(userId) : null;
+  const { getDirectChat, updateContactActivity } = useDirectChats();
+  const { getGroup, getGroupDetails, getMemberName, updateGroupActivity } = useGroupChats();
 
-  // Resolve display name: for DMs, resolve from local index or fallback to User (short-id); for groups, format id
+  const [isMembersModalOpen, setIsMembersModalOpen] = useState(false);
+
+  // Load group details in background to populate member name cache
+  useEffect(() => {
+    if (isGroup && groupId) {
+      getGroupDetails(groupId).catch(() => {});
+    }
+  }, [isGroup, groupId, getGroupDetails]);
+
+  const contact = !isGroup && userId ? getDirectChat(userId) : null;
+  const group = isGroup && groupId ? getGroup(groupId) : null;
+
+  // Resolve display name
   const displayName = isGroup
-    ? (groupId || 'group')
+    ? group?.name || (groupId || 'group')
         .replace(/^group-/, '')
         .replace(/[-_]/g, ' ')
         .replace(/\b\w/g, (char) => char.toUpperCase())
     : contact?.name || (userId ? `User (${userId.slice(0, 8)})` : 'Direct message');
 
-  // Direct messaging hook (inactive for groups per FE-007 boundary)
+  // Unified messaging hook branching
+  const dm = useDirectMessages(isGroup ? null : userId);
+  const gm = useGroupMessages(isGroup ? groupId : null);
+
   const {
     messages,
     isLoading,
@@ -50,7 +63,7 @@ export default function ChatPage({ type = 'dm' }) {
     retryMessage,
     discardMessage,
     isConnected,
-  } = useDirectMessages(isGroup ? null : userId);
+  } = isGroup ? gm : dm;
 
   // Scroll Anchoring refs
   const scrollContainerRef = useRef(null);
@@ -62,7 +75,7 @@ export default function ChatPage({ type = 'dm' }) {
   // Reset initial scroll flag when switching conversations
   useEffect(() => {
     isInitialScrollDoneRef.current = false;
-  }, [userId]);
+  }, [userId, groupId]);
 
   // Scroll anchoring on prepend
   useLayoutEffect(() => {
@@ -111,17 +124,26 @@ export default function ChatPage({ type = 'dm' }) {
     async (content) => {
       const result = await sendMessage(content);
       if (result?.ok && result?.content) {
-        // Outbound messages update sidebar activity strictly after server ACK
-        updateContactActivity(userId, {
-          messageId: result.messageId,
-          name: contact?.name,
-          lastMessage: result.content,
-          lastMessageAt: result.createdAt || new Date().toISOString(),
-        });
+        if (!isGroup && userId) {
+          // Direct messages update sidebar activity strictly after server ACK
+          updateContactActivity(userId, {
+            messageId: result.messageId,
+            name: contact?.name,
+            lastMessage: result.content,
+            lastMessageAt: result.createdAt || new Date().toISOString(),
+          });
+        } else if (isGroup && groupId) {
+          // Group messages update sidebar activity strictly after server ACK
+          updateGroupActivity(groupId, {
+            messageId: result.messageId,
+            lastMessage: result.content,
+            lastMessageAt: result.createdAt || new Date().toISOString(),
+          });
+        }
       }
       return result;
     },
-    [sendMessage, updateContactActivity, userId, contact?.name]
+    [sendMessage, updateContactActivity, updateGroupActivity, isGroup, userId, groupId, contact?.name]
   );
 
   // Retry message and update sidebar activity upon successful ACK
@@ -129,17 +151,24 @@ export default function ChatPage({ type = 'dm' }) {
     async (messageId) => {
       const result = await retryMessage(messageId);
       if (result?.ok && result?.content) {
-        // Retried messages update sidebar activity strictly after server ACK
-        updateContactActivity(userId, {
-          messageId: result.messageId,
-          name: contact?.name,
-          lastMessage: result.content,
-          lastMessageAt: result.createdAt || new Date().toISOString(),
-        });
+        if (!isGroup && userId) {
+          updateContactActivity(userId, {
+            messageId: result.messageId,
+            name: contact?.name,
+            lastMessage: result.content,
+            lastMessageAt: result.createdAt || new Date().toISOString(),
+          });
+        } else if (isGroup && groupId) {
+          updateGroupActivity(groupId, {
+            messageId: result.messageId,
+            lastMessage: result.content,
+            lastMessageAt: result.createdAt || new Date().toISOString(),
+          });
+        }
       }
       return result;
     },
-    [retryMessage, updateContactActivity, userId, contact?.name]
+    [retryMessage, updateContactActivity, updateGroupActivity, isGroup, userId, groupId, contact?.name]
   );
 
   // Discard message from local queue and state
@@ -177,7 +206,9 @@ export default function ChatPage({ type = 'dm' }) {
             </h2>
             <div className="flex items-center gap-2 text-xs">
               {isGroup ? (
-                <span className="text-relay-text-muted">Group conversation</span>
+                <span className="text-relay-text-muted">
+                  {group?.role ? `${group.role.toLowerCase()} • Group conversation` : 'Group conversation'}
+                </span>
               ) : (
                 <span className="text-relay-text-muted">Direct message</span>
               )}
@@ -186,13 +217,16 @@ export default function ChatPage({ type = 'dm' }) {
         </div>
 
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            title="Conversation options (presentation only)"
-            className="p-2 rounded-md text-relay-text-secondary hover:text-relay-text-primary hover:bg-relay-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-relay-accent"
-          >
-            <MoreVertical className="w-4 h-4" />
-          </button>
+          {isGroup && (
+            <button
+              type="button"
+              onClick={() => setIsMembersModalOpen(true)}
+              title="Group members & options"
+              className="p-2 rounded-md text-relay-text-secondary hover:text-relay-text-primary hover:bg-relay-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-relay-accent"
+            >
+              <Users className="w-4 h-4" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -201,26 +235,7 @@ export default function ChatPage({ type = 'dm' }) {
         ref={scrollContainerRef}
         className="flex-1 overflow-y-auto p-4 flex flex-col min-h-0"
       >
-        {isGroup ? (
-          /* Presentation-Only Placeholder for Group Chat (FE-007 boundary) */
-          <div className="flex-1 flex flex-col justify-end">
-            <div className="max-w-md mx-auto text-center space-y-3 pb-8">
-              <div className="w-10 h-10 rounded-full bg-relay-elevated border border-relay-border mx-auto flex items-center justify-center text-relay-accent">
-                <MessageSquare className="w-5 h-5" />
-              </div>
-              <h3 className="text-sm font-medium text-relay-text-primary">
-                Welcome to {displayName}
-              </h3>
-              <p className="text-xs text-relay-text-secondary leading-relaxed">
-                Group messaging and group history synchronization will be implemented in subsequent tasks.
-              </p>
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-relay-elevated border border-relay-border-subtle text-[11px] text-relay-text-muted font-mono">
-                <Lock className="w-3 h-3 text-relay-accent" />
-                <span>End-to-end authenticated Relay transport</span>
-              </div>
-            </div>
-          </div>
-        ) : isLoading ? (
+        {isLoading ? (
           /* Initial Loading State */
           <div className="flex-1 flex items-center justify-center">
             <div className="flex items-center gap-2 text-xs text-relay-text-muted">
@@ -238,7 +253,7 @@ export default function ChatPage({ type = 'dm' }) {
             </div>
           </div>
         ) : (
-          /* Active Direct Message Stream */
+          /* Active Message Stream */
           <div className="flex flex-col justify-end min-h-full">
             {/* Backward Pagination Button */}
             {hasMore && (
@@ -271,10 +286,12 @@ export default function ChatPage({ type = 'dm' }) {
             {!hasMore && (
               <div className="text-center py-6 space-y-1 mb-4 border-b border-relay-border-subtle/40">
                 <p className="text-xs font-medium text-relay-text-primary">
-                  Conversation with {displayName}
+                  {isGroup ? `Welcome to ${displayName}` : `Conversation with ${displayName}`}
                 </p>
                 <p className="text-[11px] text-relay-text-muted">
-                  This is the start of your message history with {displayName}.
+                  {isGroup
+                    ? 'This is the start of this group conversation.'
+                    : `This is the start of your message history with ${displayName}.`}
                 </p>
               </div>
             )}
@@ -282,15 +299,23 @@ export default function ChatPage({ type = 'dm' }) {
             {/* Message List */}
             {messages.length > 0 ? (
               <div className="space-y-1">
-                {messages.map((message) => (
-                  <MessageItem
-                    key={message.id}
-                    message={message}
-                    isOwn={message.senderId === currentUserId}
-                    onRetry={handleRetry}
-                    onDiscard={handleDiscard}
-                  />
-                ))}
+                {messages.map((message) => {
+                  const isOwn = message.senderId === currentUserId;
+                  const senderName = isGroup && !isOwn
+                    ? getMemberName(groupId, message.senderId) || message.senderName || `Member (${message.senderId?.slice(0, 8)})`
+                    : undefined;
+
+                  return (
+                    <MessageItem
+                      key={message.id}
+                      message={message}
+                      isOwn={isOwn}
+                      senderName={senderName}
+                      onRetry={handleRetry}
+                      onDiscard={handleDiscard}
+                    />
+                  );
+                })}
               </div>
             ) : (
               <div className="text-center py-12 space-y-2">
@@ -302,31 +327,19 @@ export default function ChatPage({ type = 'dm' }) {
         )}
       </div>
 
-      {/* Message Composer */}
-      {isGroup ? (
-        /* Disabled Composer for Group Chat (FE-007 boundary) */
-        <footer className="p-4 bg-relay-surface border-t border-relay-border shrink-0">
-          <div className="max-w-4xl mx-auto flex items-end gap-2 bg-relay-elevated border border-relay-border rounded-lg p-2 opacity-50">
-            <button type="button" disabled className="p-2 text-relay-text-muted">
-              <Paperclip className="w-4 h-4" />
-            </button>
-            <textarea
-              rows={1}
-              disabled
-              placeholder="Group messaging will be enabled in group tasks"
-              className="flex-1 bg-transparent border-0 text-sm text-relay-text-primary placeholder:text-relay-text-muted py-1.5 px-1 resize-none"
-            />
-            <Button size="sm" disabled className="shrink-0">
-              <Send className="w-3.5 h-3.5" />
-            </Button>
-          </div>
-        </footer>
-      ) : (
-        /* Interactive Composer for Direct Messaging */
-        <MessageComposer
-          onSend={handleSend}
-          disabled={isLoading}
-          isConnected={isConnected}
+      {/* Interactive Message Composer */}
+      <MessageComposer
+        onSend={handleSend}
+        disabled={isLoading}
+        isConnected={isConnected}
+      />
+
+      {/* Group Members Modal */}
+      {isGroup && (
+        <GroupMembersModal
+          isOpen={isMembersModalOpen}
+          onClose={() => setIsMembersModalOpen(false)}
+          groupId={groupId}
         />
       )}
     </div>

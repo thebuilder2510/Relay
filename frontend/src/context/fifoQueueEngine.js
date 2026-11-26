@@ -47,6 +47,7 @@ export function createFifoQueueEngine({
   const pendingRequests = new Map();
   let isQueuePaused = false;
   let isProcessingQueue = false;
+  let isReconciling = false;
 
   let pauseTimerId = null;
 
@@ -121,7 +122,7 @@ export function createFifoQueueEngine({
     const head = outboundQueue[0];
     if (!head) return;
 
-    if (isQueuePaused || head.isPaused || head.activeAttempt) {
+    if (isQueuePaused || isReconciling || head.isPaused || head.activeAttempt) {
       return;
     }
 
@@ -246,6 +247,7 @@ export function createFifoQueueEngine({
       }
       pendingRequests.delete(requestId);
       head.activeAttempt = null;
+      isReconciling = false;
       head.reject(payload);
       head.onStatusChange?.('failed', payload);
 
@@ -323,8 +325,9 @@ export function createFifoQueueEngine({
   /**
    * QUEUE-014: REST Recovery Queue Reconciliation.
    * Reconciles queue head against confirmed persisted messages from REST history.
+   * Supports both direct and group messages.
    *
-   * @param {Array<{ id: string, senderId: string, receiverId?: string, recipientId?: string }>} confirmedMessages
+   * @param {Array<{ id: string, senderId: string, receiverId?: string, recipientId?: string, groupId?: string }>} confirmedMessages
    * @returns {number} 1 if queue head was settled; 0 otherwise.
    */
   function reconcileSettledMessages(confirmedMessages) {
@@ -336,24 +339,46 @@ export function createFifoQueueEngine({
 
     const currentUserId = getCurrentUserId();
 
+    const isTargetMatch =
+      head.type === 'send_group_message'
+        ? (m) => m && m.groupId === head.payload?.groupId
+        : (m) => m && (m.receiverId || m.recipientId) === head.payload?.to;
+
     // Single-head model: under strict HoL blocking, ONLY head could have been transmitted
     const matched = confirmedMessages.find((m) =>
       m &&
       m.id === head.messageId &&                                  // Stable logical messageId match
       m.senderId === currentUserId &&                             // Must be outgoing message from auth user
-      (m.receiverId || m.recipientId) === head.payload?.to         // Recipient must match intended target
+      isTargetMatch(m)                                            // Target must match intended target
     );
 
     if (!matched) return 0;
 
     // Atomically settle head using identical shared semantics
     settleHeadSuccess(head, head.activeAttempt, {
-      event: 'send_message',
+      event: head.type || 'send_message',
       status: 'accepted',
       messageId: head.messageId,
     });
 
     return 1;
+  }
+
+  /**
+   * Returns a lightweight snapshot of the current queue head if it exists.
+   *
+   * @returns {{ messageId: string, type: string, payload: Object, isPaused: boolean, isSettled: boolean }|null}
+   */
+  function getPendingHead() {
+    const head = outboundQueue[0];
+    if (!head || head.isSettled) return null;
+    return {
+      messageId: head.messageId,
+      type: head.type || 'send_message',
+      payload: head.payload,
+      isPaused: Boolean(head.isPaused),
+      isSettled: Boolean(head.isSettled),
+    };
   }
 
   /**
@@ -396,17 +421,60 @@ export function createFifoQueueEngine({
   }
 
   /**
+   * Enqueues an outgoing group message into the FIFO queue.
+   *
+   * @param {Object} params
+   * @param {string} params.id - Client-generated message UUID
+   * @param {string} params.groupId - Group UUID
+   * @param {string} params.content - Message text
+   * @param {Function} [params.onStatusChange] - Status transition callback
+   * @returns {Promise<{ event: string, status: string, messageId: string }>}
+   */
+  function enqueueGroupMessage({ id, groupId, content, onStatusChange }) {
+    if (!getCurrentUserId()) {
+      return Promise.reject({
+        code: 'NOT_CONNECTED',
+        message: 'No authenticated user session',
+      });
+    }
+
+    return new Promise((resolve, reject) => {
+      const queueItem = {
+        messageId: id,
+        type: 'send_group_message',
+        payload: { id, groupId, content },
+        resolve,
+        reject,
+        isPaused: false,
+        isSettled: false,
+        activeAttempt: null,
+        transmissionAttemptCount: 0,
+        dependencyRetryCount: 0,
+        lastError: null,
+        onStatusChange: typeof onStatusChange === 'function' ? onStatusChange : null,
+      };
+
+      outboundQueue.push(queueItem);
+      processQueue();
+    });
+  }
+
+  /**
    * Manually retries the paused queue head.
    *
    * @param {string} [messageId]
    * @returns {boolean}
    */
   function retryHead(messageId) {
+    if (isReconciling) {
+      return false;
+    }
+
     const head = outboundQueue[0];
     if (!head || !head.isPaused) return false;
     if (messageId && head.messageId !== messageId) return false;
 
-    if (head.lastError && NON_RETRYABLE_ERRORS.has(head.lastError.code)) {
+    if (head.lastError && NON_RETRYABLE_ERRORS.has(head.lastError.code) && head.lastError.code !== 'NOT_FOUND') {
       return false;
     }
 
@@ -460,10 +528,39 @@ export function createFifoQueueEngine({
   }
 
   /**
+   * Marks the current queue head as interrupted with a specific code and message.
+   *
+   * @param {string} code
+   * @param {string} [message]
+   * @returns {boolean}
+   */
+  function markHeadInterrupted(code, message) {
+    const head = outboundQueue[0];
+    if (!head || head.isSettled) return false;
+
+    if (head.activeAttempt) {
+      head.activeAttempt.isSettled = true;
+      if (head.activeAttempt.timeoutId) {
+        clearTimeout(head.activeAttempt.timeoutId);
+      }
+      pendingRequests.delete(head.activeAttempt.requestId);
+      head.activeAttempt = null;
+    }
+
+    head.isPaused = true;
+    setPaused(true);
+    const err = { code, message: message || 'Message delivery interrupted.' };
+    head.lastError = err;
+    head.onStatusChange?.('interrupted', err);
+    return true;
+  }
+
+  /**
    * Handles socket disconnect: pauses active attempt.
    */
   function handleDisconnect() {
     clearPauseTimer();
+    isReconciling = false;
     const head = outboundQueue[0];
     if (head && head.activeAttempt) {
       if (head.activeAttempt.timeoutId) {
@@ -491,6 +588,7 @@ export function createFifoQueueEngine({
    */
   function handleAccountSwitch(newUserId) {
     clearPauseTimer();
+    isReconciling = false;
 
     for (const item of outboundQueue) {
       if (item.activeAttempt) {
@@ -511,7 +609,14 @@ export function createFifoQueueEngine({
     outboundQueue,
     pendingRequests,
     getIsQueuePaused: () => isQueuePaused,
+    getIsReconciling: () => isReconciling,
+    setIsReconciling: (val) => {
+      isReconciling = Boolean(val);
+    },
+    markHeadInterrupted,
+    getPendingHead,
     enqueue,
+    enqueueGroupMessage,
     processQueue,
     settleHeadSuccess,
     reconcileSettledMessages,

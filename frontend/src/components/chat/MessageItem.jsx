@@ -1,5 +1,5 @@
 import React from 'react';
-import { Check, Loader2, AlertCircle, AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
+import { Check, CheckCheck, Loader2, AlertCircle, AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
 import { isRetryableError } from '../../hooks/useDirectMessages';
 
 /**
@@ -8,11 +8,12 @@ import { isRetryableError } from '../../hooks/useDirectMessages';
  * @param {Object} props
  * @param {Object} props.message - Normalized message object
  * @param {boolean} props.isOwn - Whether the message was sent by the authenticated user
+ * @param {string} [props.senderName] - Display name of sender (for group messages)
  * @param {Function} [props.onRetry] - Callback to retry sending an interrupted/failed message
  * @param {Function} [props.onDiscard] - Callback to discard an interrupted/failed message from the queue
  */
-export default function MessageItem({ message, isOwn, onRetry, onDiscard }) {
-  const { id, content, createdAt, status, error } = message;
+export default function MessageItem({ message, isOwn, senderName, onRetry, onDiscard }) {
+  const { id, content, createdAt, status, error, deliveredAt, readAt } = message;
 
   // Format timestamp (e.g. "10:15 AM")
   const formatTime = (isoString) => {
@@ -44,6 +45,13 @@ export default function MessageItem({ message, isOwn, onRetry, onDiscard }) {
             : 'bg-relay-elevated border border-relay-border text-relay-text-primary rounded-bl-sm'
         }`}
       >
+        {/* Group Sender Name */}
+        {!isOwn && senderName && (
+          <span className="block text-xs font-semibold text-relay-accent mb-1 select-none">
+            {senderName}
+          </span>
+        )}
+
         {/* Message Content */}
         <p className="whitespace-pre-wrap leading-relaxed select-text">{content}</p>
 
@@ -64,10 +72,22 @@ export default function MessageItem({ message, isOwn, onRetry, onDiscard }) {
                 />
               )}
               {status === 'sent' && (
-                <Check
-                  className="w-3 h-3 text-white/90"
-                  title="Sent"
-                />
+                readAt ? (
+                  <CheckCheck
+                    className="w-3.5 h-3.5 text-sky-400"
+                    title="Read"
+                  />
+                ) : deliveredAt ? (
+                  <CheckCheck
+                    className="w-3.5 h-3.5 text-white/80"
+                    title="Delivered"
+                  />
+                ) : (
+                  <Check
+                    className="w-3 h-3 text-white/90"
+                    title="Sent"
+                  />
+                )
               )}
               {isInterrupted && (
                 <AlertTriangle

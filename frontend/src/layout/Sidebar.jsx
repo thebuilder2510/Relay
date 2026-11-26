@@ -1,13 +1,17 @@
 import React, { useState, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Search, Plus, MessageSquare, Activity, LogOut, AlertCircle, RefreshCw } from 'lucide-react';
+import { Search, Plus, MessageSquare, Activity, LogOut, AlertCircle, RefreshCw, Users } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { useDirectChats } from '../hooks/useDirectChats';
+import { useGroupChats } from '../hooks/useGroupChats';
 import { compareConversations } from '../context/DirectChatContext';
+import { compareGroups } from '../context/GroupChatContext';
+import { normalizeIsoTimestamp } from '../hooks/useDirectMessages';
 import Input from '../components/Input';
 import Avatar from '../components/Avatar';
 import ConversationItem from './ConversationItem';
 import UserSearchModal from '../components/UserSearchModal';
+import CreateGroupModal from '../components/CreateGroupModal';
 
 export default function Sidebar({ className = '' }) {
   const navigate = useNavigate();
@@ -22,9 +26,17 @@ export default function Sidebar({ className = '' }) {
     refreshConversations,
   } = useDirectChats();
 
+  const {
+    groups,
+    isLoading: isGroupsLoading,
+    error: groupsError,
+    refreshGroups,
+  } = useGroupChats();
+
   const [filter, setFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearchModalOpen, setIsSearchModalOpen] = useState(false);
+  const [isCreateGroupModalOpen, setIsCreateGroupModalOpen] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState(null);
   const [showNetworkPrompt, setShowNetworkPrompt] = useState(false);
@@ -62,16 +74,49 @@ export default function Sidebar({ className = '' }) {
     }
   };
 
-  // Sort conversations by monotonic activity: (normalized lastMessageAt, lastMessageId)
-  const sortedConversations = useMemo(() => {
-    return [...directChats].sort(compareConversations);
+  const sortedDirectChats = useMemo(() => {
+    return [...directChats].sort(compareConversations).map((c) => ({
+      key: `dm-${c.userId}`,
+      to: `/dm/${c.userId}`,
+      name: c.name,
+      snippet: c.lastMessage || (c.isTemporary ? 'Draft' : 'Direct message'),
+      timestamp: formatTimestamp(c.lastMessageAt || c.addedAt),
+      activityTime: c.lastMessageAt || c.addedAt || '',
+      isGroup: false,
+    }));
   }, [directChats]);
 
-  // In-memory filter on known contacts; zero network requests
-  const filteredConversations = (filter === 'group' ? [] : sortedConversations).filter((item) => {
-    if (!searchQuery.trim()) return true;
-    return item.name.toLowerCase().includes(searchQuery.trim().toLowerCase());
-  });
+  const sortedGroupChats = useMemo(() => {
+    return [...groups].sort(compareGroups).map((g) => ({
+      key: `group-${g.id}`,
+      to: `/group/${g.id}`,
+      name: g.name,
+      snippet: g.lastMessage || 'Group conversation',
+      timestamp: formatTimestamp(g.lastMessageAt),
+      activityTime: g.lastMessageAt || '',
+      isGroup: true,
+      role: g.role,
+    }));
+  }, [groups]);
+
+  const allConversations = useMemo(() => {
+    if (filter === 'dm') return sortedDirectChats;
+    if (filter === 'group') return sortedGroupChats;
+
+    return [...sortedDirectChats, ...sortedGroupChats].sort((a, b) => {
+      const normA = normalizeIsoTimestamp(a.activityTime);
+      const normB = normalizeIsoTimestamp(b.activityTime);
+      const timeDiff = normB.localeCompare(normA);
+      if (timeDiff !== 0) return timeDiff;
+      return a.name.localeCompare(b.name);
+    });
+  }, [filter, sortedDirectChats, sortedGroupChats]);
+
+  const filteredConversations = useMemo(() => {
+    if (!searchQuery.trim()) return allConversations;
+    const query = searchQuery.trim().toLowerCase();
+    return allConversations.filter((item) => item.name.toLowerCase().includes(query));
+  }, [allConversations, searchQuery]);
 
   const handleLogout = async () => {
     if (isLoggingOut) return; // Prevent duplicate submissions
@@ -128,6 +173,14 @@ export default function Sidebar({ className = '' }) {
           >
             <Activity className="w-4 h-4" />
           </Link>
+          <button
+            type="button"
+            title="Create new group"
+            onClick={() => setIsCreateGroupModalOpen(true)}
+            className="p-1.5 rounded-md text-relay-text-secondary hover:text-relay-text-primary hover:bg-relay-elevated transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-relay-accent"
+          >
+            <Users className="w-4 h-4" />
+          </button>
           <button
             type="button"
             title="New direct message"
@@ -212,18 +265,18 @@ export default function Sidebar({ className = '' }) {
           <div>
             {filteredConversations.map((item) => (
               <ConversationItem
-                key={item.userId}
-                to={`/dm/${item.userId}`}
+                key={item.key}
+                to={item.to}
                 name={item.name}
-                snippet={item.lastMessage || (item.isTemporary ? 'Draft' : 'Direct message')}
-                timestamp={formatTimestamp(item.lastMessageAt || item.addedAt)}
+                snippet={item.snippet}
+                timestamp={item.timestamp}
                 isOnline={false}
-                isGroup={false}
+                isGroup={item.isGroup}
               />
             ))}
 
             {/* Pagination Controls */}
-            {hasMore && (
+            {hasMore && filter !== 'group' && (
               <div className="p-3 text-center border-t border-relay-border-subtle">
                 <button
                   type="button"
@@ -345,6 +398,12 @@ export default function Sidebar({ className = '' }) {
       <UserSearchModal
         isOpen={isSearchModalOpen}
         onClose={() => setIsSearchModalOpen(false)}
+      />
+
+      {/* Create Group Dialog */}
+      <CreateGroupModal
+        isOpen={isCreateGroupModalOpen}
+        onClose={() => setIsCreateGroupModalOpen(false)}
       />
     </aside>
   );
