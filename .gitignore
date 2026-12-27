@@ -22,3 +22,14 @@ coverage/
 # Frontend
 frontend/dist/
 frontend/.env.local
+# Extra environment files (keep templates tracked)
+.env.*
+!.env.example
+!frontend/.env.example
+
+# Local SQL backups & dumps (keep migrations tracked)
+backup_*.sql
+*.dump
+
+# Local AI agent configuration
+.agents/
